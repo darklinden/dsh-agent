@@ -1,0 +1,414 @@
+#!/usr/bin/env zsh
+#
+# ai-speed-test — one-shot streaming benchmark for OpenAI / Anthropic style APIs.
+#
+# Sends exactly ONE streaming (SSE) curl request and reports:
+#   * ttfb   time until the first generated token arrives, stamped on the reading
+#            side so it is the first token and not the response headers. SSE
+#            comments, `event:` preludes, keepalives, empty role chunks and
+#            usage/stop chunks do not count; reasoning and tool-call deltas do
+#   * tok/s  generated tokens divided by the generation window, i.e.
+#            (last token chunk - first token chunk). Token counts come from the
+#            stream's own usage numbers when present (they cover reasoning and
+#            tool arguments too), otherwise from counting token chunks, which
+#            keeps numerator and denominator on the same footing
+#
+# Examples:
+#   bin/ai-speed-test -b https://api.openai.com -m gpt-4o-mini
+#   bin/ai-speed-test -b http://127.0.0.1:11434 -m llama3.2 --no-key
+#   bin/ai-speed-test -b https://api.anthropic.com -p anthropic -m claude-sonnet-4-5
+#   bin/ai-speed-test --json
+#
+# Values come from the repo .env first (AIST_* / OPENAI_* / ANTHROPIC_* / CCC_* / DDD_*),
+# then from flags. Nothing is written to disk.
+#
+# Exit codes: 0 ok, 1 usage/config error, 2 server/HTTP error (incl. stream
+# errors), 3 transport failure or truncated stream (numbers still printed),
+# 4 response not parseable as an SSE stream.
+
+setopt pipefail
+
+# Sub-second clock for the stream timestamps (zsh/datetime ships with zsh).
+zmodload zsh/datetime 2>/dev/null
+if [[ -n ${EPOCHREALTIME-} ]]; then
+    HAVE_FAST_CLOCK=on
+    now_ts() { print -r -- "${EPOCHREALTIME//,/.}" }
+else
+    HAVE_FAST_CLOCK=off
+    now_ts() {
+        python3 -c 'import time; print("%.6f" % time.time())' 2>/dev/null ||
+            perl -MTime::HiRes=time -e 'printf "%.6f\n", time'
+    }
+fi
+
+SCRIPT_DIR=${0:A:h}
+ROOT=${SCRIPT_DIR:h}
+
+if [ -f "$ROOT/.env" ]; then
+    set -a
+    source "$ROOT/.env" 2>/dev/null
+    set +a
+fi
+
+PROMPT_DEFAULT='Explain in full technical detail how TCP congestion control works, covering slow start, congestion avoidance, fast retransmit and modern algorithms. Write several thorough paragraphs.'
+
+# A data event counts as generated output when it carries a non-empty string in
+# one of the usual text/reasoning/tool-argument fields. This keeps the shell
+# timing anchors and the jq token accounting in agreement.
+TOKEN_RE='"(content|reasoning_content|reasoning|text|thinking|partial_json|arguments)"[[:space:]]*:[[:space:]]*"[^"]'
+
+usage() {
+    cat <<'EOF'
+ai-speed-test — measure LLM streaming TTFB and tokens/sec with a single curl request
+
+Usage:
+  ai-speed-test [options]
+
+Options:
+  -b, --base-url URL     API base url (admits .../v1, .../chat/completions, .../messages)
+  -k, --api-key KEY      auth token (use --no-key for local endpoints without auth)
+  -m, --model NAME       model id
+  -p, --protocol NAME    openai (default) | anthropic
+  -n, --max-tokens N     max_tokens to request (default 512)
+      --prompt TEXT      prompt to send (default: a long technical question)
+      --timeout SEC      curl --max-time (default 120)
+      --usage            ask OpenAI-style endpoints for usage in the stream
+                         (stream_options.include_usage) so tok/s uses exact
+                         token counts instead of counting token chunks
+      --no-key           send no auth header (local servers)
+      --json             print one machine readable JSON line
+  -h, --help             this help
+
+Env defaults (first hit wins; .env in the repo root is sourced automatically):
+  base url : AIST_BASE_URL   OPENAI_BASE_URL   CCC_BASE_URL   DDD_BASE_URL
+  api key  : AIST_API_KEY    then ANTHROPIC_API_KEY / DDD_AUTH_TOKEN for
+             -p anthropic, or OPENAI_API_KEY / CCC_AUTH_TOKEN / DDD_AUTH_TOKEN
+             for -p openai
+  model    : AIST_MODEL      OPENAI_MODEL      CCC_MODEL      DDD_MODEL
+  protocol : AIST_PROTOCOL   DDD_PROTOCOL
+
+Reported: connect (curl time_pretransfer, request ready), firstbyte (curl
+time_starttransfer, first response byte, i.e. headers), ttfb (first generated
+token), total (stream closed), generate (ttfb -> last token chunk), token count
+with its source, tok/s and chars/s (chars counts text, reasoning and tool
+argument payloads). A generation window under 20 ms means the server buffered
+the stream and tok/s is flagged unreliable. Exit codes: 0 ok, 1 usage,
+2 server/HTTP, 3 transport/truncated, 4 not an SSE stream.
+EOF
+}
+
+err() { print -u2 -- "ai-speed-test: $*"; }
+die() { err "$*"; exit 1; }
+
+BASE_URL="${AIST_BASE_URL:-${OPENAI_BASE_URL:-${CCC_BASE_URL:-${DDD_BASE_URL:-}}}}"
+MODEL="${AIST_MODEL:-${OPENAI_MODEL:-${CCC_MODEL:-${DDD_MODEL:-}}}}"
+PROTOCOL="${AIST_PROTOCOL:-${DDD_PROTOCOL:-openai}}"
+API_KEY=''
+KEY_FROM_FLAG=off
+MAX_TOKENS=512
+PROMPT="$PROMPT_DEFAULT"
+TIMEOUT=120
+WANT_USAGE=off
+NO_KEY=off
+JSON_OUT=off
+
+need_value() { [[ -n ${2-} ]] || die "$1 needs a value"; }
+
+while (( $# )); do
+    case "$1" in
+        -b|--base-url)   need_value "$1" "${2-}"; BASE_URL="$2";             shift 2 ;;
+        -k|--api-key)    need_value "$1" "${2-}"; API_KEY="$2"; KEY_FROM_FLAG=on; shift 2 ;;
+        -m|--model)      need_value "$1" "${2-}"; MODEL="$2";                shift 2 ;;
+        -p|--protocol)   need_value "$1" "${2-}"; PROTOCOL="$2";             shift 2 ;;
+        -n|--max-tokens) need_value "$1" "${2-}"; MAX_TOKENS="$2";           shift 2 ;;
+        --prompt)        need_value "$1" "${2-}"; PROMPT="$2";               shift 2 ;;
+        --timeout)       need_value "$1" "${2-}"; TIMEOUT="$2";              shift 2 ;;
+        --usage)         WANT_USAGE=on; shift ;;
+        --no-key)        NO_KEY=on; shift ;;
+        --json)          JSON_OUT=on; shift ;;
+        -h|--help)       usage; exit 0 ;;
+        *)               die "unknown option: $1 (try --help)" ;;
+    esac
+done
+
+command -v curl >/dev/null || die "curl not found"
+command -v jq   >/dev/null || die "jq not found"
+[[ "$MAX_TOKENS" == <-> ]] && (( MAX_TOKENS >= 1 )) || die "--max-tokens must be a positive integer, got: $MAX_TOKENS"
+[[ "$TIMEOUT"    == <-> ]] && (( TIMEOUT    >= 1 )) || die "--timeout must be a positive integer, got: $TIMEOUT"
+[[ -n "$BASE_URL" ]] || die "no base url: pass --base-url or set AIST_BASE_URL"
+[[ -n "$MODEL"    ]] || die "no model: pass --model or set AIST_MODEL"
+
+case "${PROTOCOL:l}" in
+    openai|openai-completions|openai-chat|chat|completions) PROTOCOL=openai ;;
+    anthropic|anthropic-messages|messages|claude)           PROTOCOL=anthropic ;;
+    *) die "unsupported protocol: $PROTOCOL (use openai or anthropic)" ;;
+esac
+
+# Keys are picked per protocol so an exported ANTHROPIC_API_KEY never leaks
+# into an openai request (and the reverse).
+if [[ $KEY_FROM_FLAG == off ]]; then
+    if [[ "$PROTOCOL" == anthropic ]]; then
+        API_KEY="${AIST_API_KEY:-${ANTHROPIC_API_KEY:-${DDD_AUTH_TOKEN:-}}}"
+    else
+        API_KEY="${AIST_API_KEY:-${OPENAI_API_KEY:-${CCC_AUTH_TOKEN:-${DDD_AUTH_TOKEN:-}}}}"
+    fi
+fi
+
+# Never echo the token, even if a gateway mirrors headers or wraps the key
+# into an error message inside the stream.
+redact() {
+    local text="$1"
+    if [[ -n "$API_KEY" && "$text" == *"$API_KEY"* ]]; then
+        text=${text//"$API_KEY"/[redacted]}
+    fi
+    print -r -- "$text"
+}
+
+# ---- endpoint --------------------------------------------------------------
+base="${BASE_URL%/}"
+if [[ "$PROTOCOL" == openai ]]; then
+    case "$base" in
+        */chat/completions) URL="$base" ;;
+        */v1)               URL="$base/chat/completions" ;;
+        */completions)      die "legacy /completions endpoints are not supported: $base" ;;
+        *)                  URL="$base/v1/chat/completions" ;;
+    esac
+else
+    case "$base" in
+        */messages) URL="$base" ;;
+        */v1)       URL="$base/messages" ;;
+        *)          URL="$base/v1/messages" ;;
+    esac
+fi
+
+# ---- request body ----------------------------------------------------------
+if [[ "$PROTOCOL" == openai ]]; then
+    if [[ $WANT_USAGE == on ]]; then usage_flag=true; else usage_flag=false; fi
+    payload=$(jq -n \
+        --arg model "$MODEL" --arg prompt "$PROMPT" \
+        --argjson n "$MAX_TOKENS" --argjson usage "$usage_flag" \
+        '{model:$model, stream:true, max_tokens:$n,
+          messages:[{role:"user", content:$prompt}]}
+         + (if $usage then {stream_options:{include_usage:true}} else {} end)') \
+        || die "failed to build request body"
+else
+    payload=$(jq -n \
+        --arg model "$MODEL" --arg prompt "$PROMPT" --argjson n "$MAX_TOKENS" \
+        '{model:$model, max_tokens:$n, stream:true,
+          messages:[{role:"user", content:$prompt}]}') \
+        || die "failed to build request body"
+fi
+
+headers=(-H 'content-type: application/json' -H 'accept: text/event-stream')
+if [[ $NO_KEY == off && -n "$API_KEY" ]]; then
+    headers+=(-H "authorization: Bearer $API_KEY")
+    [[ "$PROTOCOL" == anthropic ]] && headers+=(-H "x-api-key: $API_KEY" -H 'anthropic-version: 2023-06-01')
+elif [[ $NO_KEY == off ]]; then
+    err "warning: no api key found, sending the request unauthenticated (use --no-key to silence)"
+fi
+[[ $HAVE_FAST_CLOCK == off ]] && err "warning: zsh/datetime unavailable, timing falls back to a forking clock and tok/s will be pessimistic"
+
+# ---- one streaming request -------------------------------------------------
+# curl streams the SSE body straight into the read loop. The loop stamps, with
+# a fork-free clock, the first/last `data:` event and the first/last event that
+# carries real output, which gives a real token-to-token generation window.
+# curl -w appends one meta line (http status + timings + error) that the loop
+# recognises and strips.
+META_MARK='__AIST_META__'
+body='' meta=''
+first_data_ts='' last_data_ts='' first_tok_ts='' last_tok_ts=''
+start_ts=$(now_ts)
+[[ -n $start_ts ]] || die "no sub-second clock available (zsh/datetime, python3 or perl required)"
+
+while IFS= read -r line; do
+    if [[ $HAVE_FAST_CLOCK == on ]]; then now=${EPOCHREALTIME//,/.}; else now=$(now_ts); fi
+    if [[ $line == ${META_MARK}\ * ]]; then
+        meta="$line"
+        continue
+    fi
+    # a UTF-8 BOM in front of the first event would hide it from the matchers
+    if [[ -z $first_data_ts && $line == $'\uFEFF'* ]]; then
+        line=${line#$'\uFEFF'}
+    fi
+    body+="$line"$'\n'
+    if [[ $line == data:* ]]; then
+        [[ -n $first_data_ts ]] || first_data_ts=$now
+        last_data_ts=$now
+        if [[ $line =~ $TOKEN_RE ]]; then
+            [[ -n $first_tok_ts ]] || first_tok_ts=$now
+            last_tok_ts=$now
+        fi
+    fi
+done < <(curl -sS -N --no-buffer --max-time "$TIMEOUT" -X POST "$URL" \
+            "${headers[@]}" --data-binary "$payload" \
+            -w "\n${META_MARK} %{http_code} %{time_pretransfer} %{time_starttransfer} %{time_total} %{errormsg}\n" \
+            2>/dev/null)
+
+end_ts=$(now_ts)
+
+HTTP_CODE=000 PRETRANSFER=0 STARTTRANSFER=0 CURL_TOTAL=0 CURL_ERR=''
+if [[ -n "$meta" ]]; then
+    read -r HTTP_CODE PRETRANSFER STARTTRANSFER CURL_TOTAL CURL_ERR <<< "${meta#${META_MARK} }"
+    [[ "$CURL_ERR" == '%{errormsg}' ]] && CURL_ERR=''   # curl < 7.75 has no %{errormsg}
+else
+    err "no response at all from $URL (curl timeout after ${TIMEOUT}s?)"
+    exit 3
+fi
+
+if [[ "$HTTP_CODE" == "000" ]]; then
+    err "transport failure for $URL${CURL_ERR:+: $CURL_ERR}"
+    [[ -n "${body//[[:space:]]/}" ]] && redact "$body" >&2
+    exit 3
+fi
+
+if [[ "$HTTP_CODE" != "200" ]]; then
+    err "http $HTTP_CODE from $URL${CURL_ERR:+: $CURL_ERR}"
+    [[ -n "${body//[[:space:]]/}" ]] && redact "$body" >&2
+    exit 2
+fi
+
+TRANSPORT_FAILED=off
+if [[ -n "$CURL_ERR" ]]; then
+    TRANSPORT_FAILED=on
+    err "curl: $CURL_ERR (stream truncated, numbers below are partial)"
+fi
+
+# ---- token accounting ------------------------------------------------------
+if [[ "$PROTOCOL" == openai ]]; then
+    stats=$(print -r -- "$body" | jq -R -s '
+        def texts: [ (.choices[]? | .delta?
+                        | (.content?, .reasoning_content?, .reasoning?)),
+                     (.choices[]? | .delta?.tool_calls[]? | .function?.arguments?) ]
+                   | map(select(type == "string" and length > 0));
+        [ split("\n")[]
+          | sub("^\uFEFF"; "") | sub("^\\s+"; "")
+          | select(startswith("data:"))
+          | ltrimstr("data:") | sub("^\\s+"; "")
+          | select(. != "" and . != "[DONE]")
+          | (fromjson? // empty) ] as $c
+        | { events:  ($c | length),
+            deltas:  ([$c[] | select((texts | length) > 0)] | length),
+            chars:   ([$c[] | texts[]] | join("") | length),
+            usage:   ([$c[] | .usage.completion_tokens? | numbers] | last),
+            finished: ([$c[] | .choices[]? | .finish_reason? | select(. != null)] | length > 0),
+            errors:  ([$c[] | select(.error != null) | (.error.message? // "error")] | join("; ")) }')
+else
+    stats=$(print -r -- "$body" | jq -R -s '
+        def texts: [ (.delta? | (.text?, .thinking?, .partial_json?)) ]
+                   | map(select(type == "string" and length > 0));
+        [ split("\n")[]
+          | sub("^\uFEFF"; "") | sub("^\\s+"; "")
+          | select(startswith("data:"))
+          | ltrimstr("data:") | sub("^\\s+"; "")
+          | select(. != "")
+          | (fromjson? // empty) ] as $e
+        | { events:  ($e | length),
+            deltas:  ([$e[] | select((texts | length) > 0)] | length),
+            chars:   ([$e[] | texts[]] | join("") | length),
+            usage:   ([$e[] | select(.type == "message_delta") | .usage.output_tokens? | numbers] | last),
+            finished: ([$e[] | select(.type == "message_stop" or .delta.stop_reason? != null)] | length > 0),
+            errors:  ([$e[] | select(.type == "error") | (.error.message? // "error")] | join("; ")) }')
+fi
+
+if [[ -z "$stats" || "$stats" != \{* ]]; then
+    err "could not parse the response body as SSE from $URL"
+    redact "$body" >&2
+    exit 4
+fi
+
+# @tsv keeps all six columns non-empty (read would collapse empty middle
+# fields), so the error text travels as "-" and is mapped back here.
+fields=$(print -r -- "$stats" | jq -r '
+    [.events, .deltas, (.usage // "null"), .chars,
+     (.errors | if . == "" or . == null then "-" else . end), .finished]
+    | map(tostring) | @tsv') \
+    || die "failed to interpret the parsed stream stats"
+IFS=$'\t' read -r EVENTS DELTAS USAGE CHARS STREAM_ERR FINISHED <<< "$fields"
+[[ "$STREAM_ERR" == "-" ]] && STREAM_ERR=''
+
+if (( ${EVENTS:-0} == 0 )); then
+    err "no SSE data lines in the 200 response from $URL${STREAM_ERR:+ (server said: $STREAM_ERR)}"
+    [[ -n "${body//[[:space:]]/}" ]] && redact "$body" >&2
+    exit 4
+fi
+
+RC=0
+if [[ -n "$STREAM_ERR" ]]; then
+    err "stream reported an error: $(redact "$STREAM_ERR")"
+    if (( ${DELTAS:-0} == 0 )); then
+        redact "$body" >&2
+        exit 2
+    fi
+    err "warning: measurement is from a truncated stream"
+    RC=2
+fi
+[[ $TRANSPORT_FAILED == on ]] && RC=3
+[[ "$FINISHED" == "true" ]] || err "warning: the stream ended without a finish_reason / message_stop marker (answer may be cut short)"
+
+if [[ "$USAGE" != "null" && "$USAGE" != "" && "$USAGE" != "0" ]]; then
+    TOKENS="$USAGE"; TOKEN_SOURCE="usage"
+else
+    TOKENS="${DELTAS:-0}"; TOKEN_SOURCE="deltas"
+fi
+
+# ttfb / window are anchored on token chunks; anything less (SSE comments,
+# event: preludes, empty role or usage-only chunks) falls back to the data
+# events so the numbers still come out sane for unknown stream shapes.
+FINAL_FIRST_TS=${first_tok_ts:-${first_data_ts:-$end_ts}}
+FINAL_LAST_TS=${last_tok_ts:-${last_data_ts:-$end_ts}}
+
+timings=$(LC_ALL=C awk \
+    -v s="$start_ts" -v f="$FINAL_FIRST_TS" -v e="$FINAL_LAST_TS" -v z="$end_ts" \
+    -v n="$TOKENS" -v ch="${CHARS:-0}" 'BEGIN {
+    s += 0; f += 0; e += 0; z += 0; n += 0; ch += 0;
+    ttfb = f - s; if (ttfb < 0) ttfb = 0;
+    total = z - s; if (total < 0) total = 0;
+    win = e - f; if (win <= 0) win = 0;
+    tps = (win > 0) ? n / win : 0;
+    cps = (win > 0) ? ch / win : 0;
+    reliable = (win >= 0.02) ? 1 : 0;
+    printf "%.3f %.3f %.3f %.1f %.0f %d", ttfb, total, win, tps, cps, reliable;
+}') || die "failed to compute timings"
+read -r TTFB TOTAL GEN_WINDOW TPS CPS WINDOW_OK <<< "$timings"
+[[ -n "$TTFB" && -n "$TPS" ]] || die "failed to compute timings"
+if [[ "$WINDOW_OK" != "1" ]]; then
+    err "warning: generation window is only ${GEN_WINDOW}s (server likely buffered the stream); tok/s is not reliable"
+fi
+
+if [[ $JSON_OUT == on ]]; then
+    jq -cn \
+        --arg url "$URL" --arg model "$MODEL" --arg protocol "$PROTOCOL" \
+        --argjson http "$HTTP_CODE" \
+        --argjson ttfb "$TTFB" --argjson total "$TOTAL" --argjson window "$GEN_WINDOW" \
+        --argjson tokens "$TOKENS" --arg source "$TOKEN_SOURCE" \
+        --argjson tps "$TPS" --argjson chars "${CHARS:-0}" --argjson cps "$CPS" \
+        --argjson truncated "$([[ $TRANSPORT_FAILED == on ]] && echo true || echo false)" \
+        --argjson window_reliable "$([[ $WINDOW_OK == 1 ]] && echo true || echo false)" \
+        --arg stream_error "$(redact "$STREAM_ERR")" \
+        '{endpoint:$url, model:$model, protocol:$protocol, http:$http,
+          ttfb_s:$ttfb, total_s:$total, generation_window_s:$window,
+          window_reliable:$window_reliable,
+          tokens:$tokens, tokens_source:$source, tok_per_s:$tps,
+          chars:$chars, chars_per_s:$cps,
+          truncated:$truncated, stream_error:$stream_error}' \
+        || die "failed to format JSON output"
+    exit $RC
+fi
+
+printf '%s\n' "=== ai-speed-test ==="
+printf '%-10s %s\n' "endpoint"  "$URL"
+printf '%-10s %s\n' "model"     "$MODEL"
+printf '%-10s %s\n' "protocol"  "$PROTOCOL"
+printf '%-10s %s\n' "http"      "$HTTP_CODE"
+printf '%s\n' "--- timing (s) ---"
+printf '%-10s %s\n' "connect"   "$PRETRANSFER"
+printf '%-10s %s\n' "firstbyte" "$STARTTRANSFER"
+printf '%-10s %s\n' "ttfb"      "$TTFB"
+printf '%-10s %s\n' "total"     "$TOTAL"
+printf '%-10s %s\n' "generate"  "$GEN_WINDOW"
+printf '%s\n' "--- throughput ---"
+printf '%-10s %s (%s)\n' "tokens"  "$TOKENS" "$TOKEN_SOURCE"
+printf '%-10s %s\n' "tok/s"     "$TPS"
+printf '%-10s %s\n' "chars"     "${CHARS:-0}"
+printf '%-10s %s\n' "chars/s"   "$CPS"
+exit $RC
