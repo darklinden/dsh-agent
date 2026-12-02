@@ -361,8 +361,10 @@ sse_parse() {
         else
             continue
         fi
-        delta=$(print -r -- "$data" | jq -j '(.choices[0].delta.content // .choices[0].message.content // .choices[0].text // empty)' 2>/dev/null)
-        if [[ -z $delta ]]; then
+        # 命令替换 $(...) 会吃掉末尾换行，而分段恰好可能是只有 "\n\n" 的块：
+        # 用前缀 C 标记"这块有正文"，再用哨兵保住尾部换行，一次 jq 搞定。
+        delta=$(print -r -- "$data" | jq -jr '(.choices[0].delta.content // .choices[0].message.content // .choices[0].text) as $c | if $c == null then "" else "C" + $c + "\u001f" end' 2>/dev/null)
+        if [[ $delta != C* ]]; then
             # 推理模型的 reasoning_content 不算正文，但它是首字延迟的来源：
             # tty 下每 20 块打一个点，免得看起来卡死。
             reason=$(print -r -- "$data" | jq -j '(.choices[0].delta.reasoning_content // empty)' 2>/dev/null)
@@ -376,11 +378,11 @@ sse_parse() {
             print -u2 -- ""
         fi
         first=0
-        if [[ -n $delta ]]; then
-            # 直接 append，不经 tee：tee 写普通文件会块缓冲，Ctrl-C 时缓冲区里的正文会丢。
-            print -rn -- "$delta" >>"$OUTFILE"
-            (( STDOUT_ONLY == 1 )) && print -rn -- "$delta"
-        fi
+        delta=${delta#C}
+        delta=${delta%$'\x1f'}
+        # 直接 append，不经 tee：tee 写普通文件会块缓冲，Ctrl-C 时缓冲区里的正文会丢。
+        print -rn -- "$delta" >>"$OUTFILE"
+        (( STDOUT_ONLY == 1 )) && print -rn -- "$delta"
     done
 }
 
@@ -409,7 +411,9 @@ api_call_once() {
         return 1
     fi
     LAST_USAGE=$(print -r -- "$body" | jq -c '.usage // empty' 2>/dev/null)
-    content=$(print -r -- "$body" | jq -r '(.choices[0].message.content // .choices[0].delta.content // .choices[0].text // empty)' 2>/dev/null)
+    # 同 sse_parse：命令替换会吃掉末尾换行，用哨兵保住整段正文的结尾。
+    content=$(print -r -- "$body" | jq -jr '(.choices[0].message.content // .choices[0].delta.content // .choices[0].text // empty) + "\u001f"' 2>/dev/null)
+    content=${content%$'\x1f'}
     [[ -n $content ]] || { print -u2 -- "ai-write: 上游返回空正文"; return 1; }
     print -rn -- "$content" >>"$OUTFILE"
     (( STDOUT_ONLY == 1 )) && print -rn -- "$content"
