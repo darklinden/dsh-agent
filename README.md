@@ -16,7 +16,8 @@ dangerous-command guard. It also carries the support files those launchers read 
 bin/          everything executable and on PATH
 assets/       tracked support files read by scripts (presets, patch overlays, AGENTS template)
 third-party/  submodules: ai-bridge, micro-agent, dsh-purge-community, dsh-pi-tui,
-              dsh-blender-plugin, dsh-permission-rules, dsh-sillytavern-presets
+              dsh-blender-plugin, dsh-permission-rules, dsh-sillytavern-presets,
+              dsh-sandbox-policy-trash
 var/          gitignored runtime state: var/logs/<tool>/
 dsh-home/     gitignored DSH homes, one directory per launcher (may hold credentials
               and session history)
@@ -189,6 +190,36 @@ a policy aid, not the isolation boundary: patterns run on text and can be dodged
 by quoting or encoding, while the sandbox and approval policy remain what
 confines effects.
 
+## Trash grant
+
+`dsh-agent` mounts `assets/sandbox-policy-trash.patch.yml` as an additional
+`--patch` overlay and installs `@darklinden/dsh-sandbox-policy-trash` into the
+profile on first use. The plugin grants the OS trash directory — macOS `~/.Trash`, Linux
+`$XDG_DATA_HOME/Trash` or `~/.local/share/Trash` — as an additional writable
+root for `workspace-write` Sessions, so the system `trash` command used by
+`bin/trash` is not blocked by the sandbox. The grant is per Session and
+runtime-only: it never changes `sandbox/mode` or `approval/policy`, and it is
+removed when the Agent is disposed.
+
+`DSH_TRASH_GRANT=off` launches without the patch. `_PATCH`, `_SOURCE` and `_PKG`
+move the grant patch, install source and package name. The patch row names a
+fixed package, so a non-default `_PKG` needs a matching `_PATCH` that names that
+package; the launcher refuses the default patch in that case instead of mounting
+an unresolvable row. `_SOURCE` is used only when the plugin is not already
+installed; re-run `dsh plugin add` to switch an installed copy. A missing plugin
+or a failed install costs a warning and an unpatched launch, never the boot; a
+patch file that exists but is malformed is trusted configuration and can still
+fail at load.
+
+The plugin rejects symlinked or aliased trash paths, matching the sandbox's own
+additional-root validation. On a system whose `$HOME` or `$XDG_DATA_HOME` is a
+symlink, edit `assets/sandbox-policy-trash.patch.yml` (or point `_PATCH` at a
+copy) and add `roots: ['/physical/path/to/Trash']` to the row's `config`.
+
+The plugin is the `third-party/dsh-sandbox-policy-trash` submodule. A fresh
+checkout needs `git submodule update --init third-party/dsh-sandbox-policy-trash`
+(or `./install.sh`).
+
 ## SillyTavern presets
 
 `dsh-sillytavern` is a thin front end for `dsh-agent` with its own home
@@ -225,11 +256,14 @@ the model's behaviour can change; only import presets you trust.
 ## Trash
 
 `bin/trash` is the suite's cross-platform deletion path. It never invents a
-`~/.trash`: macOS uses Finder (or a real `trash` binary when installed), Linux
-uses `gio trash` / `trash-cli` and falls back to the freedesktop XDG Trash, and
-WSL sends `/mnt/<drive>` paths to the Windows Recycle Bin while keeping Linux-side
-files in the XDG Trash. It accepts one or more paths, refuses `/` and drive/mount
-roots, and never overwrites an existing trash entry. On success it logs
+`~/.trash`: macOS uses a real `trash` binary when installed, then Finder, then a
+same-filesystem `mv` fallback into `~/.Trash`; Linux uses `gio trash` /
+`trash-cli` and falls back to the freedesktop XDG Trash; and WSL sends
+`/mnt/<drive>` paths to the Windows Recycle Bin while keeping Linux-side files in
+the XDG Trash. The `mv` fallbacks append `-YYYYMMDDHHmmss-<random>` to the trash
+entry name and use `mv -n`, so an existing entry is never overwritten. The macOS
+fallback does not create Finder's Put Back metadata. `bin/trash` accepts one or
+more paths, refuses `/` and drive/mount roots, and on success logs
 `trash <path> => <trash location>` to stderr.
 
 ## License

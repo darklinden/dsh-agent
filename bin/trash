@@ -8,7 +8,8 @@
 # trash-cli package first.
 #
 # Backends, in order:
-#   macOS       a real `trash` on PATH (self excluded), else Finder via osascript
+#   macOS       a real `trash` on PATH (self excluded), else Finder via
+#               osascript, else a same-filesystem `mv` into ~/.Trash
 #   WSL /mnt/X  Windows Recycle Bin via powershell.exe + Microsoft.VisualBasic
 #   Linux       a real `trash` on PATH, `gio trash`, `trash-put`, then XDG Trash
 #
@@ -16,6 +17,11 @@
 # case: home trash when the target is on the same filesystem, and
 # $topdir/.Trash/$uid or $topdir/.Trash-$uid otherwise. It moves the item into
 # the selected trash and writes the Path= / DeletionDate= metadata.
+#
+# Both `mv` fallbacks rename the destination with a
+# -YYYYMMDDHHmmss-<random> suffix and use `mv -n`, so a same-name item already
+# in the trash is never overwritten. The macOS fallback is same-filesystem only;
+# it does not copy an external-volume item into the home trash.
 #
 # Safety: paths are resolved to absolute paths (the final symlink is not
 # followed), `/` and drive/mount roots are refused, and an existing trash entry
@@ -36,9 +42,11 @@ Usage: trash [--] PATH...
 Move files and directories to the real OS trash.
 
 Backends:
-  macOS  a real `trash` binary when installed, otherwise Finder via osascript
+  macOS  a real `trash` binary, Finder via osascript, or a same-filesystem mv
   Linux  a real `trash`, `gio trash`, `trash-put`, or the XDG Trash fallback
   WSL    Windows Recycle Bin for /mnt/<drive> paths; XDG Trash for Linux files
+
+The mv fallbacks append -YYYYMMDDHHmmss-<random> to the trash entry name.
 
 Options:
   -h, --help   show this help and exit
@@ -181,6 +189,88 @@ ensure_trash_dirs() {
     return 0
 }
 
+# A timestamp plus a random word for the `mv` fallbacks. The suffix is applied
+# to the destination name, not the source path, so the original path and the
+# XDG Path= metadata stay intact. /dev/urandom is preferred; $$ is a last resort.
+unique_suffix() {
+    _us_stamp=$(date +%Y%m%d%H%M%S 2>/dev/null) || return 1
+    _us_rand=$(od -An -N4 -tu4 /dev/urandom 2>/dev/null | tr -d ' \n')
+    case $_us_rand in
+        ''|*[!0-9]*) _us_rand=$$ ;;
+    esac
+    printf '%s\n' "-$_us_stamp-$_us_rand"
+}
+
+# Move $1 into directory $2 under a fresh name. `mv -n` and the existence
+# checks turn a collision into a retry instead of an overwrite. $3, when set,
+# is an XDG info directory whose matching .trashinfo name must also be free.
+# Sets trash_dest to the exact destination on success.
+mv_to_trash() {
+    _mt_src=$1
+    _mt_dir=$2
+    _mt_info_dir=${3:-}
+    _mt_base=$(basename "$_mt_src") || return 1
+
+    # NAME_MAX applies to the final component. Reserve the longest suffix
+    # (-YYYYMMDDHHmmss-<10 digits> = 26 bytes) and, for XDG, the .trashinfo
+    # suffix. Remove whole characters until the base fits, so a multibyte
+    # name is not cut mid-character.
+    _mt_name_max=$(getconf NAME_MAX "$_mt_dir" 2>/dev/null) || _mt_name_max=
+    case $_mt_name_max in
+        ''|*[!0-9]*) _mt_name_max=255 ;;
+    esac
+    _mt_name_extra=0
+    [ -n "$_mt_info_dir" ] && _mt_name_extra=10
+    _mt_base_max=$((_mt_name_max - 26 - _mt_name_extra))
+    if [ "$_mt_base_max" -le 0 ]; then
+        trash_error="filesystem name limit is too small for a trash suffix in $_mt_dir"
+        return 1
+    fi
+    _mt_base_len=$(printf '%s' "$_mt_base" | LC_ALL=C wc -c)
+    _mt_base_len=${_mt_base_len##* }
+    while [ "$_mt_base_len" -gt "$_mt_base_max" ]; do
+        _mt_base=${_mt_base%?}
+        _mt_base_len=$(printf '%s' "$_mt_base" | LC_ALL=C wc -c)
+        _mt_base_len=${_mt_base_len##* }
+    done
+
+    _mt_try=0
+    while [ "$_mt_try" -lt 100 ]; do
+        _mt_try=$((_mt_try + 1))
+        _mt_suffix=$(unique_suffix) || {
+            trash_error='cannot generate a unique trash name'
+            return 1
+        }
+        _mt_name=$_mt_base$_mt_suffix
+        _mt_dest=$_mt_dir/$_mt_name
+        if [ -e "$_mt_dest" ] || [ -L "$_mt_dest" ]; then
+            continue
+        fi
+        if [ -n "$_mt_info_dir" ] && {
+            [ -e "$_mt_info_dir/$_mt_name.trashinfo" ] ||
+            [ -L "$_mt_info_dir/$_mt_name.trashinfo" ]
+        }; then
+            continue
+        fi
+        mv -n "$_mt_src" "$_mt_dest" 2>/dev/null
+        if [ ! -e "$_mt_src" ] && [ ! -L "$_mt_src" ]; then
+            if [ -e "$_mt_dest" ] || [ -L "$_mt_dest" ]; then
+                trash_dest=$_mt_dest
+                return 0
+            fi
+            trash_error="the target is gone but not present at $_mt_dest"
+            return 1
+        fi
+        if [ -e "$_mt_dest" ] || [ -L "$_mt_dest" ]; then
+            continue
+        fi
+        trash_error="cannot move the target into $_mt_dir"
+        return 1
+    done
+    trash_error="too many collisions while naming the trash entry for $_mt_base"
+    return 1
+}
+
 # Best-effort destination for backends that do not report the exact entry they
 # created (gio, trash-put, a real trash binary). The XDG fallback overrides
 # this with the exact files/<name> path.
@@ -263,35 +353,8 @@ xdg_trash() {
         return 1
     }
 
-    _x_base=$(basename "$_x_abs")
-    _x_name=$_x_base
-    _x_n=1
-    while [ -e "$_x_trash/files/$_x_name" ] || [ -L "$_x_trash/files/$_x_name" ] \
-          || [ -e "$_x_trash/info/$_x_name.trashinfo" ] \
-          || [ -L "$_x_trash/info/$_x_name.trashinfo" ]; do
-        _x_name=$_x_base.$_x_n
-        _x_n=$((_x_n + 1))
-        [ "$_x_n" -gt 9999 ] && {
-            trash_error="too many existing trash entries named $_x_base"
-            return 1
-        }
-    done
-
-    if ! mv "$_x_abs" "$_x_trash/files/$_x_name"; then
-        if [ -e "$_x_abs" ] || [ -L "$_x_abs" ]; then
-            trash_error="cannot move the target into $_x_trash/files"
-            return 1
-        fi
-    fi
-    if [ -e "$_x_abs" ] || [ -L "$_x_abs" ]; then
-        trash_error='the target still exists after the move'
-        return 1
-    fi
-    if [ ! -e "$_x_trash/files/$_x_name" ] && [ ! -L "$_x_trash/files/$_x_name" ]; then
-        trash_error="the target is gone but not present at $_x_trash/files/$_x_name"
-        return 1
-    fi
-    trash_dest="$_x_trash/files/$_x_name"
+    mv_to_trash "$_x_abs" "$_x_trash/files" "$_x_trash/info" || return 1
+    _x_name=${trash_dest##*/}
 
     _x_enc=$(urlencode "$_x_relpath")
     _x_date=$(date +%Y-%m-%dT%H:%M:%S)
@@ -300,7 +363,9 @@ xdg_trash() {
         printf 'Path=%s\n' "$_x_enc"
         printf 'DeletionDate=%s\n' "$_x_date"
     } > "$_x_trash/info/$_x_name.trashinfo"; then
-        if mv "$_x_trash/files/$_x_name" "$_x_abs" 2>/dev/null; then
+        if mv -n "$_x_trash/files/$_x_name" "$_x_abs" 2>/dev/null \
+           && [ ! -e "$_x_trash/files/$_x_name" ] \
+           && [ ! -L "$_x_trash/files/$_x_name" ]; then
             trash_error='cannot write trash metadata; the target was moved back'
         else
             trash_error="cannot write trash metadata; the target is at $_x_trash/files/$_x_name"
@@ -324,6 +389,37 @@ mac_trash() {
             -e 'tell application "Finder" to delete ((item 1 of argv) as POSIX file)' \
             -e 'end run' "$_m_abs" >/dev/null 2>&1
         [ ! -e "$_m_abs" ] && [ ! -L "$_m_abs" ] && return 0
+    fi
+
+    # Last resort: rename within the same filesystem. The suffix keeps a
+    # same-name item already in ~/.Trash from being overwritten. This does not
+    # create Finder's Put Back metadata, and it deliberately refuses a
+    # cross-filesystem copy (the real `trash` binary handles external volumes).
+    _m_home=${HOME:-}
+    if [ -n "$_m_home" ]; then
+        _m_trash=$_m_home/.Trash
+        if [ ! -d "$_m_trash" ]; then
+            mkdir -p -m 700 "$_m_trash" 2>/dev/null || {
+                trash_error="cannot create $_m_trash for the mv fallback"
+                return 1
+            }
+        fi
+        _m_trash=$(CDPATH= cd -P "$_m_trash" 2>/dev/null && pwd -P) || {
+            trash_error="cannot resolve $_m_home/.Trash for the mv fallback"
+            return 1
+        }
+        _m_src_dev=$(stat -f %d "$_m_abs" 2>/dev/null) || _m_src_dev=
+        _m_dst_dev=$(stat -f %d "$_m_trash" 2>/dev/null) || _m_dst_dev=
+        if [ -z "$_m_src_dev" ] || [ -z "$_m_dst_dev" ]; then
+            trash_error='cannot determine the filesystem for the mv fallback'
+            return 1
+        fi
+        if [ "$_m_src_dev" != "$_m_dst_dev" ]; then
+            trash_error="refusing mv fallback across filesystems (dev $_m_src_dev != $_m_dst_dev)"
+            return 1
+        fi
+        mv_to_trash "$_m_abs" "$_m_trash" && return 0
+        return 1
     fi
     trash_error='Finder/osascript could not move the target to the Trash'
     return 1

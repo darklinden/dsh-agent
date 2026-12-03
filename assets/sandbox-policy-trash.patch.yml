@@ -1,0 +1,18 @@
+# dsh-sandbox-policy-trash — grant the OS trash directory.
+#
+# Mounted by `dsh-agent` as an additional --patch overlay (DSH_TRASH_GRANT=off skips
+# it). The row inserts the plugin; the plugin registers the platform trash
+# directory (macOS ~/.Trash, Linux $XDG_DATA_HOME/Trash) as an additional
+# writable root for each live Session under workspace-write. The grant is
+# runtime-only; it never changes sandbox/mode or approval/policy.
+#
+# A missing or failed install skips this overlay with a warning, so a boot never
+# depends on the trash grant. The launcher installs the plugin into the profile
+# on first use; editing this file changes the row, not the package. The row names
+# the default package; a custom DSH_TRASH_GRANT_PKG needs a copy of this file
+# whose row names that package, passed via DSH_TRASH_GRANT_PATCH.
+- insert:
+    - id: sandbox-policy-trash
+      name: '@darklinden/dsh-sandbox-policy-trash'
+      config:
+        enabled: true

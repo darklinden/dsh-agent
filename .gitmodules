@@ -26,3 +26,7 @@
 	path = third-party/dsh-sillytavern-presets
 	url = https://github.com/Xxsttb/dsh-sillytavern-presets.git
 	branch = main
+[submodule "third-party/dsh-sandbox-policy-trash"]
+	path = third-party/dsh-sandbox-policy-trash
+	url = https://github.com/darklinden/dsh-sandbox-policy-trash.git
+	branch = main

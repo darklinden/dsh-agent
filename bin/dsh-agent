@@ -8,6 +8,14 @@
 # as a second --patch overlay. DSH_PERMISSION_RULES=off skips it; a missing
 # plugin or a failed install costs a warning, never the boot.
 #
+# Trash grant: the launcher installs the dsh-sandbox-policy-trash plugin into
+# the profile on first use and mounts assets/sandbox-policy-trash.patch.yml as
+# an additional --patch overlay. It grants the OS trash directory (macOS ~/.Trash,
+# Linux XDG) as an additional writable root for workspace-write Sessions, so
+# bin/trash works without a per-command sandbox escalation.
+# DSH_TRASH_GRANT=off skips it; a missing plugin or a failed install costs a
+# warning, never the boot.
+#
 # Modeled on ccc: source a side-by-side .env and export it. Unlike ccc, which
 # runs its CLI as a child, this launcher `exec`s it, so signals and the exit
 # code pass straight through.
@@ -87,6 +95,22 @@
 #                        it at a github: spec once the plugin is published).
 #   DSH_PERMISSION_RULES_PKG     optional. Installed package name
 #                        (default @darklinden/dsh-permission-rules).
+#   DSH_TRASH_GRANT      optional. on (default) mounts
+#                        assets/sandbox-policy-trash.patch.yml as an additional --patch
+#                        overlay: grants the OS trash directory to workspace-write
+#                        Sessions. off launches without it.
+#   DSH_TRASH_GRANT_PATCH   optional. Grant-patch path
+#                        (default <repo>/assets/sandbox-policy-trash.patch.yml).
+#                        It must name the package in _PKG; a present but
+#                        malformed patch is a configuration error, not a
+#                        degraded boot.
+#   DSH_TRASH_GRANT_SOURCE  optional. Install source for the grant plugin
+#                        (default <repo>/third-party/dsh-sandbox-policy-trash).
+#                        Used only when the plugin is not already installed;
+#                        re-run `dsh plugin add` to switch an installed copy.
+#   DSH_TRASH_GRANT_PKG     optional. Installed package name
+#                        (default @darklinden/dsh-sandbox-policy-trash). A
+#                        non-default name needs a matching _PATCH that names it.
 #   DSH_PI_TUI_SOURCE    optional. Local dsh-pi-tui checkout every profile links
 #                        the TUI bundle from (default <repo>/third-party/dsh-pi-tui,
 #                        ADR-0013). `npm` uses the published package instead; a
@@ -368,6 +392,51 @@ else
     fi
 fi
 
+# ── trash grant ─────────────────────────────────────────────────────────────
+# The grant plugin is a profile dependency like the rule plugin; the row is a
+# tracked patch asset mounted as an additional --patch overlay. It grants the OS
+# trash directory so `bin/trash` works under workspace-write; a missing plugin
+# or a failed install degrades to a normal launch instead of an unresolvable row.
+TRASH_GRANT_DEFAULT_PATCH="$ROOT/assets/sandbox-policy-trash.patch.yml"
+TRASH_GRANT_DEFAULT_PKG='@darklinden/dsh-sandbox-policy-trash'
+TRASH_GRANT_PATCH="${DSH_TRASH_GRANT_PATCH:-$TRASH_GRANT_DEFAULT_PATCH}"
+TRASH_GRANT_SOURCE="${DSH_TRASH_GRANT_SOURCE:-$ROOT/third-party/dsh-sandbox-policy-trash}"
+TRASH_GRANT_PKG="${DSH_TRASH_GRANT_PKG:-$TRASH_GRANT_DEFAULT_PKG}"
+TRASH_GRANT_STATE=off
+
+trash_grant_ready() {
+    [ -f "$PROFILE_DIR/node_modules/$TRASH_GRANT_PKG/package.json" ] \
+        && node -e 'const m = require(process.argv[1]); const d = m.dependencies ?? {}; process.exit(process.argv[2] in d ? 0 : 1)' "$PROFILE_DIR/package.json" "$TRASH_GRANT_PKG"
+}
+
+if [ "${DSH_TRASH_GRANT:-on}" = "off" ]; then
+    TRASH_GRANT_STATE=off
+elif [ ! -f "$TRASH_GRANT_PATCH" ]; then
+    TRASH_GRANT_STATE=unavailable
+    echo "Trash grant: unavailable — no patch at $TRASH_GRANT_PATCH" >&2
+elif [ "$TRASH_GRANT_PKG" != "$TRASH_GRANT_DEFAULT_PKG" ] \
+     && [ "$TRASH_GRANT_PATCH" -ef "$TRASH_GRANT_DEFAULT_PATCH" ]; then
+    # The shipped patch names the default package; mounting it for a renamed
+    # package would leave an unresolvable row and break the boot.
+    TRASH_GRANT_STATE=unavailable
+    echo "Trash grant: unavailable — DSH_TRASH_GRANT_PKG=$TRASH_GRANT_PKG needs a DSH_TRASH_GRANT_PATCH that names that package" >&2
+else
+    if ! trash_grant_ready; then
+        echo "Trash grant: installing $TRASH_GRANT_PKG into $PROFILE_DIR ..."
+        if DSH_HOME="$DSH_HOME_DIR" dsh plugin --profile "$PROFILE" -- add "$TRASH_GRANT_SOURCE"; then
+            echo "Trash grant: installed"
+        else
+            echo "Trash grant: WARNING — install failed; launching without the trash grant" >&2
+        fi
+    fi
+    if trash_grant_ready; then
+        TRASH_GRANT_STATE=on
+    else
+        TRASH_GRANT_STATE=unavailable
+        echo "Trash grant: WARNING — $TRASH_GRANT_PKG is not installed; launching without the trash grant" >&2
+    fi
+fi
+
 # Built-in web_search off, web_fetch kept. Both tools come from ONE preset row
 # (`tool-web`), owned by the AGENT PRESET rather than by this profile's rows:
 # dsh-pi-tui already disables the host-plane row, and the model-facing pair is
@@ -586,6 +655,13 @@ elif [ "$PERMISSION_RULES_STATE" = "off" ]; then
 else
     echo "Permission rules: $PERMISSION_RULES_STATE"
 fi
+if [ "$TRASH_GRANT_STATE" = "on" ]; then
+    echo "Trash grant: on ($TRASH_GRANT_PATCH)"
+elif [ "$TRASH_GRANT_STATE" = "off" ]; then
+    echo "Trash grant: off"
+else
+    echo "Trash grant: $TRASH_GRANT_STATE"
+fi
 if [ -n "$DERIVED" ]; then
     echo "Web search: built-in web_search disabled, web_fetch kept (preset '$PRESET' takeover${DERIVED_CACHED:+, cached})"
 else
@@ -659,9 +735,15 @@ if [ "${DSA_AGENTS_LINK:-${DSA_SEED_AGENTS:-on}}" != "off" ]; then
 fi
 
 # --patch is repeatable: the generated overlay carries the route/preset rows,
-# the rule patch carries the declarative permission table. The rule patch is
-# mounted only when the plugin is actually installed, so a failed install
-# degrades to a normal launch instead of an unresolvable row.
+# the rule patch carries the declarative permission table, and the trash-grant
+# patch grants the OS trash directory. Each optional patch is mounted only when
+# its plugin is actually installed, so a failed install degrades to a normal
+# launch instead of an unresolvable row.
 PATCH_ARGS=(--patch "$OVERLAY")
-[ "$PERMISSION_RULES_STATE" = "on" ] && PATCH_ARGS+=(--patch "$PERMISSION_RULES_PATCH")
+if [ "$PERMISSION_RULES_STATE" = "on" ]; then
+    PATCH_ARGS+=(--patch "$PERMISSION_RULES_PATCH")
+fi
+if [ "$TRASH_GRANT_STATE" = "on" ]; then
+    PATCH_ARGS+=(--patch "$TRASH_GRANT_PATCH")
+fi
 exec dsh --profile "$PROFILE" "${PATCH_ARGS[@]}" "${PRESET_ARG[@]}" "${SESSION_ARG[@]}" "$@"
