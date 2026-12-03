@@ -33,6 +33,10 @@ Three facts decide the design:
   rebuild `dist/`, so after a pull a linked profile would keep running the old
   build with no signal.
 
+  > Amended by ADR-0014 (2026-12-02): `dsh-upgrade` now pulls submodules with
+  > `--ff-only` before rebuilding the linked checkouts. The pointer movement is
+  > left uncommitted for `push-all`; the command still never commits.
+
 ADR-0012 pinned the SillyTavern bootstrap at 0.5.6 because the host was
 `0.2.2-rc.1` and the checkout's 0.5.7 requires `dsh >= 0.2.2-rc.3`. The host is
 now `0.2.2-rc.5`, so the local 0.5.7 satisfies its own `engines.dsh`.
@@ -73,6 +77,12 @@ now `0.2.2-rc.5`, so the local 0.5.7 satisfies its own `engines.dsh`.
    there, so no submodule commit moves and the superproject stays clean — unless
    a rebuild rewrites the tracked `generated/` tree, which the helper reports
    instead of hiding.
+
+   > Amended by ADR-0014: `dsh-upgrade` now fast-forwards the submodule before rebuilding
+   > and audits every profile's `link:` target. The rebuild is no longer its only
+   > checkout mutation, and the "no submodule commit moves" claim above is
+   > superseded.
+
    `--check` reports `tui-current` / `tui-stale`, and fails on a broken checkout
    instead of calling it stale.
 5. **Degrade, but never lie.** A missing checkout, a failed build with no

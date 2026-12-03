@@ -10,9 +10,10 @@
 # nothing, and a link to a stale one silently boots the previous code. This
 # command is the one place that closes both gaps.
 #
-# Callers: bin/dsh-agent (pre-flight, before the profile check), bin/dsh-upgrade
-# (after the plugin step, for every profile that links the checkout) and
-# install.sh (fresh clone). Safe to run by hand after editing third-party sources.
+# Callers: bin/dsh-agent (pre-flight, before the profile check) and
+# bin/dsh-upgrade (for the default checkout and every profile that links one),
+# including via the install.sh symlink. Safe to run by hand after editing
+# third-party sources.
 #
 # Staleness is a stamp, not just a file: dist/.dsh-build-stamp is written only
 # after a build completes, so an interrupted build (tsdown cleans dist/ first)

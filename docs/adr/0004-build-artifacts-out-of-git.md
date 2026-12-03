@@ -4,7 +4,9 @@
 
 Accepted (2026-11-16). Amended 2026-11-16: `photocraft-cli` now tracks the latest release
 instead of a pinned version — see "Version selection" below. The `var/home/dsh` creation
-below is superseded by ADR-0008 (`dsh-home/` is the DSH home root now).
+below is superseded by ADR-0008 (`dsh-home/` is the DSH home root now). Amended
+2026-12-02: `install.sh` is now a symlink to `bin/dsh-upgrade`, and the Rust builds are
+skipped when `var/build/<binary>.commit` matches the submodule commit — see ADR-0014.
 
 ## Context
 

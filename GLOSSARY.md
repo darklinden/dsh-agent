@@ -9,18 +9,23 @@ needs the word.
 **superproject** — this repo (`dsh-agent`) as a git repository. It records the pinned
 commit of every submodule but not their contents.
 
-**submodule** — one of the seven repos checked out under `third-party/`. Each keeps its
+**submodule** — one of the eight repos checked out under `third-party/`. Each keeps its
 own `.git`, its own remote, and its own history; the superproject only stores a commit
 pointer.
 
 **`bin/`** — the single flat directory put on `PATH`. Holds the launchers, the guard,
-the guard shims, and the binaries `install.sh` produces. Anything here is executable.
+the guard shims, and the binaries `dsh-upgrade` produces. Anything here is executable.
 
 **`assets/`** — tracked support files that scripts *read* but never put on `PATH`:
 presets, patch overlays, and the AGENTS template.
 
-**`var/`** — gitignored runtime state: `var/logs/<tool>/`. Deleting it loses logs,
-never source.
+**`var/`** — gitignored runtime state: `var/logs/<tool>/` and
+`var/build/<binary>.commit`. Deleting it loses logs and forces one rebuild, never
+source.
+
+**build stamp** — `var/build/<binary>.commit`, the submodule commit a Rust binary was
+built from (`<commit>+dirty` when the checkout was dirty). A matching stamp, a clean
+checkout, and an existing binary skip the cargo build entirely.
 
 **`dsh-home/`** — gitignored repo-local root for DSH homes, one subdirectory per
 launcher (`dsh-agent`, `dsh-jailbreak`, `dsh-photocraft`, `dsh-blender`,
@@ -35,9 +40,10 @@ files are resolved next to the script (`$SCRIPT_DIR/<file>`). Once scripts live 
 `bin/` and data in `assets/`, that assumption only still holds for the guard bundle,
 which is kept together in `bin/` on purpose (ADR-0005).
 
-**`install.sh`** — the idempotent bootstrap at the repo root. Initialises submodules,
-builds `bin/ai-bridge` and `bin/ma`, fetches `bin/photocraft-cli`, creates `var/` and
-`dsh-home/`, and reports whether `bin/` is on `PATH`. It never edits shell configuration.
+**`install.sh`** — symlink to `bin/dsh-upgrade`; both names run the same idempotent
+refresh: submodules, `bin/ai-bridge`/`bin/ma`, the TUI build, `bin/photocraft-cli`,
+`var/` + `dsh-home/`, the global dsh, and every profile's plugins. It never edits shell
+configuration.
 
 ## Guard
 

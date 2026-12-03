@@ -2,8 +2,8 @@
 
 Launcher suite for [DSH](https://www.npmjs.com/package/@deepseek-ai/dsh): opinionated
 entry points that give each session its own home, model endpoint, agent preset, and a
-dangerous-command guard. It also carries the support files those launchers read and an
-`install.sh` that builds what cannot live in git.
+dangerous-command guard. It also carries the support files those launchers read and a
+`dsh-upgrade` that builds what cannot live in git (`install.sh` is a symlink to it).
 
 > **Status:** Stage 1 of the migration is done — the `bin/`, `assets/` and `var/` layout is
 > in place. Stages 2–6 (secret gate, first commit, submodules, build, retiring
@@ -18,11 +18,11 @@ assets/       tracked support files read by scripts (presets, patch overlays, AG
 third-party/  submodules: ai-bridge, micro-agent, dsh-purge-community, dsh-pi-tui,
               dsh-blender-plugin, dsh-permission-rules, dsh-sillytavern-presets,
               dsh-sandbox-policy-trash
-var/          gitignored runtime state: var/logs/<tool>/
+var/          gitignored runtime state: var/logs/<tool>/, var/build/<binary>.commit
 dsh-home/     gitignored DSH homes, one directory per launcher (may hold credentials
               and session history)
 .env          local secrets, never committed
-install.sh    submodules -> build -> fetch -> var/ + dsh-home/ -> PATH report
+install.sh    symlink -> bin/dsh-upgrade (same command)
 ```
 
 Decisions behind this layout are recorded as ADRs in [`docs/adr/`](docs/adr/); vocabulary
@@ -37,41 +37,44 @@ cp .env.example .env && chmod 600 .env   # fill in the values
 ./install.sh
 ```
 
-`--recursive` has nothing to fetch until Stage 4 adds the submodules: before that,
-`third-party/` stays empty and `./install.sh` skips its submodule pass because there is no
-`.gitmodules` to read. Nothing else in the clone changes.
-
-`install.sh` is idempotent. It initialises submodules, builds the linked
-`dsh-pi-tui` checkout (`dist/` is gitignored, so a fresh clone has no TUI build —
-see below), builds `bin/ai-bridge` and `bin/ma`
-with `cargo build --release` (then `cargo clean`s the multi-GB `target/`), fetches
-`photocraft-cli` from its GitHub release (macOS only — elsewhere it warns and skips, or
-installs a binary you pass as `PHOTOCRAFT_CLI=/path/to/photocraft-cli`), creates `var/` and
-`dsh-home/`, and tells you
-whether `bin/` is on `PATH`. It never edits your shell configuration; add this line
-yourself, above any older copy of these scripts:
+`./install.sh` is a symlink to `bin/dsh-upgrade`, so a fresh clone runs the same
+command an existing checkout uses to refresh itself. It initialises submodules,
+builds the linked `dsh-pi-tui` checkout (`dist/` is gitignored, so a fresh clone
+has no TUI build — see below), builds `bin/ai-bridge` and `bin/ma` with
+`cargo build --release` (a no-op while `var/build/<binary>.commit` matches the
+submodule commit, the checkout is clean, and the binary exists; a real build is
+followed by `cargo clean` of the multi-GB `target/`), fetches `photocraft-cli`
+from its GitHub release (macOS only —
+elsewhere it warns and skips, or installs a binary you pass as
+`PHOTOCRAFT_CLI=/path/to/photocraft-cli`), creates `var/` and `dsh-home/`, then
+upgrades the global dsh and every profile. It never edits your shell
+configuration; add this line yourself, above any older copy of these scripts:
 
 ```sh
 export PATH="/path/to/dsh-agent/bin:$PATH"
 ```
 
-Requirements: `dsh` installed globally, `zsh` (every launcher and helper), `pnpm`
-(profile installs and the TUI build), a Rust toolchain (`rustup`), `curl`/`unzip`,
-and `git` for the plugin install.
+Requirements: `zsh` (every launcher and helper), `node`/`npm` for the global
+dsh, `pnpm` (profile installs and the TUI build), a Rust toolchain (`rustup`)
+when a binary needs rebuilding, `curl`/`unzip` for photocraft-cli, and `git` for
+submodules and the plugin install. `dsh` itself is installed or upgraded by this
+command.
 
 ## Upgrade
 
-`bin/dsh-upgrade` refreshes the global dsh, then every profile's plugins:
+`bin/dsh-upgrade` refreshes the sources and local build products, the global
+dsh, then every profile's plugins:
 
 ```sh
-dsh-upgrade          # npm -g dsh@latest, then dsh plugin update in every profile
-dsh-upgrade --check  # report the dsh version and each profile's outdated packages
+dsh-upgrade          # submodules, local binaries, dsh@latest, then every profile
+dsh-upgrade --check  # report submodule, binary, TUI, dsh and profile status
 ```
 
 Needs `node` and `pnpm` (`dsh plugin` forwards to pnpm); the dsh half also needs
-a global `npm`. It upgrades dsh first, and the profile updates then run npm's
-own global dsh (`npm prefix -g`/bin/dsh), never a different dsh earlier on
-`PATH`. `--no-dsh` skips the upgrade and uses the dsh already on `PATH` instead.
+a global `npm`. It refreshes submodules and local binaries first, upgrades dsh
+next, and the profile updates then run npm's own global dsh
+(`npm prefix -g`/bin/dsh), never a different dsh earlier on `PATH`. `--no-dsh`
+skips the upgrade and uses the dsh already on `PATH` instead.
 
 Each profile's `package.json`, `pnpm-lock.yaml` and `pnpm-workspace.yaml` are
 copied to `backups/dsh-upgrade/<timestamp>/` before pnpm runs, and pnpm's output
@@ -81,23 +84,39 @@ frozen `dsh plugin -- install`) and the update retried; a failed update prints
 the exact `cp` commands plus the `pnpm install` that rebuilds `node_modules`
 from them. A profile that fails does not stop the others, and the command exits
 1 if any failed. `--latest` lets pnpm cross the ranges in `package.json` (major
-versions included, not with `--check`); `--no-dsh` / `--no-plugins` run one half
+versions included, not with `--check`); `--no-dsh` / `--no-plugins` run one part
 only.
 
-`--check` runs `pnpm outdated` in every profile and installs nothing.
+`--check` reports submodule state (against the last fetch), Rust and TUI build
+state, the installed photocraft-cli version, and `pnpm outdated`; it fetches,
+builds, installs and updates nothing.
 
-Scope: profile dependencies, plus the build of the local TUI checkout they link.
-`link:` plugins follow their `third-party/` checkout, and pulling that checkout
-stays `pull-all`'s job — moving a submodule commit would change the
-superproject's git state, which this command never does. What `pull-all` cannot
-do is rebuild: the checkout's `dist/` is gitignored, so a pulled source would
-keep booting the previous code. `dsh-upgrade` therefore rebuilds every linked
-checkout (`dsh-pi-tui-build`, a no-op while current) after the profile step —
-restoring the previous build if the rebuild fails — and `--check` reports
-`tui-current` / `tui-stale` / `check-failed` instead of building. The Blender
-plugin is loaded by file path, so a dsh upgrade may need its rebuild. If dsh
-reports an incompatible plugin at boot, review the printed
-`dsh plugin ... allow-version` command before granting it.
+Scope: submodules, local binaries, the TUI build, the global dsh, and profile
+dependencies. Every submodule is fast-forwarded to its `.gitmodules` branch tip
+with `--ff-only`; a dirty, diverged, or wrongly-branched checkout is reported
+and skipped, never stashed, merge-committed or reset. Moving a submodule HEAD leaves the
+superproject's pointer uncommitted, so run `push-all` to record it — this
+command never commits.
+
+`bin/ai-bridge` and `bin/ma` are rebuilt only when `var/build/<binary>.commit`
+does not match the submodule commit, the binary is missing, or the checkout is
+dirty. A dirty build records `<commit>+dirty`, so a later clean checkout at the
+same commit still rebuilds. The TUI checkout(s) are rebuilt with
+`dsh-pi-tui-build` after the update (a no-op while `dist/` is current), and every
+profile's `link:` dependency is checked for a live checkout; a dangling link is
+a failure instead of a boot on an old copy. The trash grant plugin has no build
+step: it follows its submodule and the profile update like every other `link:`
+plugin.
+
+`--no-submodules`, `--no-build` and `--no-photocraft` skip their steps;
+`--no-dsh` / `--no-plugins` run one part only. The Blender plugin is loaded by
+file path, so a dsh upgrade may need its rebuild. If dsh reports an
+incompatible plugin at boot, review the printed `dsh plugin ... allow-version`
+command before granting it.
+
+Run it from a normal shell: an agent tool shell routes `git` through the suite
+guard, which blocks `git pull`/`git merge`, so the submodule step only
+initialises missing checkouts and warns instead of moving existing pointers.
 
 ## Entry points
 
@@ -108,7 +127,7 @@ reports an incompatible plugin at boot, review the printed
 | `dsh-jailbreak` | `dsh-agent` with the purge plugin installed into the profile |
 | `dsh-blender` | `dsh-agent` in the Blender home, with the Blender plugin row (needs the `dsh-blender-plugin` submodule built) |
 | `dsh-sillytavern` | `dsh-agent` in its own home with a SillyTavern AI preset imported as the active TUI prompt layer (no Web UI needed) |
-| `dsh-upgrade` | upgrade the global dsh, every plugin in `dsh-home/*/profiles/*`, and the linked TUI build (see `--help`) |
+| `dsh-upgrade` | refresh submodules, `bin/ai-bridge`/`bin/ma`, the TUI build, the global dsh, and every plugin in `dsh-home/*/profiles/*`; `install.sh` is a symlink to it (see `--help`) |
 | `dsh-pi-tui-build` | build the local `dsh-pi-tui` checkout the profiles link (`--check` reports, `--force` rebuilds) |
 | `ai-bridge`, `ai-bridge-with-log` | the local model bridge, foreground or logged in the background |
 | `ccc`, `commit` | small helpers |
@@ -159,8 +178,8 @@ with the repair command rather than booted on the old copy. `DSH_PI_TUI_SOURCE=n
 package — against an already-linked profile it prints the exact revert command
 instead of pretending to have switched.
 
-`pull-all` owns the checkout's commits; `dsh-upgrade` rebuilds it after the
-profile step, and `install.sh` builds it on a fresh clone. The checkout pins
+`dsh-upgrade` updates the submodules and rebuilds the checkout; `install.sh` is
+the same command, so a fresh clone builds it too. The checkout pins
 `pnpm` in `packageManager`; where that pin cannot be materialized (read-only
 `HOME`, a sandboxed home), the build retries once with the `pnpm` on `PATH`.
 

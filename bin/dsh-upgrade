@@ -1,20 +1,31 @@
 #!/usr/bin/env zsh
 
-# dsh-upgrade — upgrade the global dsh and every plugin in each DSH home.
+# dsh-upgrade — make the suite current: submodules, local binaries, dsh, plugins.
 #
-# Why this exists: dsh and its plugins move independently, and this suite keeps
-# one profile per home under dsh-home/. Updating dsh alone leaves plugin ranges
-# stale; updating a profile against the old dsh can adopt a plugin that the next
-# dsh refuses. This command therefore upgrades dsh FIRST, then lets that new dsh
-# resolve every profile, so the new plugin manager and its compatibility rules
-# are the ones deciding the update.
+# Why this exists: dsh, its plugins, and the local sources under third-party/
+# move independently, and this suite keeps one profile per home under dsh-home/.
+# Updating dsh alone leaves plugin ranges stale; updating a profile against the
+# old dsh can adopt a plugin that the next dsh refuses. This command therefore
+# refreshes the sources and the local build products FIRST, then upgrades dsh,
+# and only then lets that new dsh resolve every profile, so the new plugin
+# manager and its compatibility rules are the ones deciding the update.
+#
+# install.sh is a symlink to this script. Both names run the same flow; there is
+# no second copy of the bootstrap logic.
 #
 # Default run:
-#   1. npm install -g --allow-scripts=<list> @deepseek-ai/dsh@latest
-#   2. for every <homes-root>/*/profiles/* that has a package.json:
+#   1. git submodule update --init for missing submodules, then a --ff-only fast-forward
+#      of every initialized submodule on its .gitmodules branch
+#   2. cargo build --release for third-party/{ai-bridge,micro-agent}; the result
+#      is installed as bin/{ai-bridge,ma}. A build is skipped when the recorded
+#      submodule commit (var/build/<binary>.commit) still matches, the checkout
+#      is clean, and the binary exists
+#   3. bin/dsh-pi-tui-build for the default third-party/dsh-pi-tui checkout and
+#      for every checkout a profile links (ADR-0013)
+#   4. the latest photocraft-cli release (macOS; skipped elsewhere)
+#   5. npm install -g --allow-scripts=<list> @deepseek-ai/dsh@latest
+#   6. for every <homes-root>/*/profiles/* that has a package.json:
 #        <npm-prefix>/bin/dsh plugin --profile <profile> -- update
-#   3. for every local source a profile links (@xmoon76/dsh-pi-tui):
-#        bin/dsh-pi-tui-build <checkout>
 #
 # In the default flow, profile updates deliberately use npm's own global dsh,
 # not whatever `dsh` happens to come first on PATH: a dev checkout or an older
@@ -34,35 +45,37 @@
 # failing profile never stops the remaining ones; the command exits 1 if any
 # requested step failed.
 #
-# Scope: profile dependencies, plus the build of any local source those profiles
-# link. `link:` plugins (the permission rules, the SillyTavern presets) follow
-# their third-party/ checkout, and pulling that checkout stays pull-all's job —
-# this command must not move a submodule commit. What pull-all cannot do is
-# rebuild: a checkout's dist/ is gitignored, so after a pull the linked bundle
-# (the TUI, ADR-0013) still loads the previous code. Step 3 closes that gap by
-# calling bin/dsh-pi-tui-build, which is a no-op while dist/ is current.
-# The Blender plugin is loaded by file path from its own checkout and is not a
-# profile dependency, so a dsh upgrade may need a rebuild. Submodules' sources
-# and bin/ binaries are otherwise out of scope: this command is safe to run from
-# any directory and never changes the superproject's git state on its own
-# (dist/ and node_modules/ are ignored inside the checkout; the one exception is
-# a rebuild that rewrites the tracked generated/ tree, which is reported and left
-# for the operator to commit or revert).
+# Submodules stay the source of truth. They are fast-forwarded with --ff-only:
+# a dirty, diverged, or wrongly-branched checkout is reported and skipped;
+# nothing is stashed, merge-committed or reset.
+# Moving a submodule HEAD dirties the superproject's recorded pointer; this
+# command never commits or pushes it, so push-all remains the way to record the
+# new pointers. `--check` does not fetch, pull, build or install anything.
+#
+# The trash grant plugin (third-party/dsh-sandbox-policy-trash) has no build
+# step. It follows the same path as every other link: plugin: the submodule update
+# updates its source, and the per-profile link audit plus `dsh plugin update`
+# keeps the profile's node_modules link current. dsh-agent still installs the
+# plugin into a profile on first use; this command does not add rows to profiles
+# that do not already declare it.
 #
 # Safety:
 #   * no sudo and no shell-configuration edits; a global prefix npm cannot write
 #     is reported with the exact command instead;
-#   * dsh is upgraded first and a failure aborts before any profile is touched;
+#   * dsh is upgraded before any profile is touched;
 #   * no allow-version is auto-granted; dsh reports an incompatible plugin at
 #     boot with the exact approval command, which stays a human decision;
 #   * --latest is opt-in: without it pnpm respects the ranges already declared
 #     in package.json; with it ranges (and major versions) can move.
 #
 # Options:
-#   -n, --check       report dsh and per-profile update availability; installs
-#                     and updates nothing
+#   -n, --check       report dsh, submodule, binary, TUI and profile update
+#                     availability; fetches, builds, installs and updates nothing
 #       --no-dsh      skip the global dsh upgrade
 #       --no-plugins  skip the profile plugin updates
+#       --no-submodules  skip the submodule init/update
+#       --no-build    skip the Rust and TUI builds
+#       --no-photocraft  skip the photocraft-cli check/download
 #   -L, --latest      pass --latest to pnpm update (not valid with --check)
 #   -h, --help        show this help
 #
@@ -74,13 +87,26 @@
 #                             at ~/.dsh for a user-global install)
 #   DSH_UPGRADE_BACKUP_ROOT   profile manifest backups
 #                             (default <repo>/backups/dsh-upgrade)
+#   PHOTOCRAFT_CLI            local photocraft-cli binary, installed as-is
+#   PHOTOCRAFT_CLI_VERSION    photocraft-cli version (default: the latest release)
 #
-# Exit status: 0 all requested updates succeeded (or --check completed);
-# 1 an upgrade/check failed; 2 a usage error.
+# Exit status: 0 all requested steps succeeded (or --check completed);
+# 1 a step failed; 2 a usage error.
 
-BASEDIR=$(dirname "$0")
-SCRIPT_DIR="$(realpath "${BASEDIR}")"
-ROOT="$(dirname "$SCRIPT_DIR")"
+emulate -L zsh
+
+PROG="${0:t}"
+case "$0" in
+    */*)
+        SCRIPT_PATH="${0:A}"
+        ;;
+    *)
+        SCRIPT_PATH="$(command -v -- "$0" 2>/dev/null || print -r -- "$0")"
+        SCRIPT_PATH="${SCRIPT_PATH:A}"
+        ;;
+esac
+SCRIPT_DIR="${SCRIPT_PATH:h}"
+ROOT="${SCRIPT_DIR:h}"
 
 DSH_SPEC="${DSH_UPGRADE_DSH_SPEC:-@deepseek-ai/dsh@latest}"
 ALLOW_SCRIPTS="${DSH_UPGRADE_ALLOW_SCRIPTS:-@deepseek-ai/dsh-subprocess-local,koffi,node-pty,@google/genai,protobufjs}"
@@ -93,14 +119,24 @@ BACKUP_ROOT="${DSH_UPGRADE_BACKUP_ROOT:-$ROOT/backups/dsh-upgrade}"
 HOMES_ROOT="${HOMES_ROOT:A}"
 BACKUP_ROOT="${BACKUP_ROOT:A}"
 STAMP="$(date +%Y%m%dT%H%M%S).$$"
+PHOTOCRAFT_VERSION="${PHOTOCRAFT_CLI_VERSION:-}"
+PHOTOCRAFT_BIN="${PHOTOCRAFT_CLI:-}"
+PHOTOCRAFT_TMP=""
 
 MODE=update
 DO_DSH=1
 DO_PLUGINS=1
+DO_SUBMODULES=1
+DO_BUILD=1
+DO_PHOTOCRAFT=1
 LATEST=0
 DFAILED=0
+SUBMODULES_MOVED=0
 SUMMARY=()
-typeset -A PI_TUI_LINKS
+typeset -A TUI_SOURCES
+profiles=()
+submodule_paths=()
+submodule_names=()
 DSH_BEFORE=""
 DSH_AFTER=""
 DSH_CMD=""
@@ -108,32 +144,39 @@ DSH_NPM_BEFORE=""
 LATEST_DSH=""
 
 usage() {
+    print "Usage: $PROG [options]"
+    print ""
     cat <<'EOF'
-Usage: dsh-upgrade [options]
-
-Upgrade the global dsh, then every plugin in each DSH home's profiles.
+Make the suite current: submodules, local binaries, the TUI build, the global
+dsh, and every profile's plugins. install.sh is a symlink to this script, so
+both names run the same flow.
 
 Default run:
+  git submodule update --init + fast-forward every submodule to its branch tip
+  cargo build --release -> bin/ai-bridge, bin/ma   (skipped when the commit stamp matches)
+  bin/dsh-pi-tui-build <checkout>                  (default checkout + linked ones)
+  photocraft-cli latest release                    (macOS; skipped elsewhere)
   npm install -g --allow-scripts=<list> @deepseek-ai/dsh@latest
-  <npm-prefix>/bin/dsh plugin --profile <profile> -- update   (every profile)
-  bin/dsh-pi-tui-build <checkout>                             (every linked source)
+  dsh plugin --profile <profile> -- update         (every profile)
 
-The dsh upgrade runs first, and the profiles are then resolved by npm's global
-dsh, not by a different dsh earlier on PATH. --no-dsh skips the upgrade and uses
-the dsh already on PATH instead. Each profile's package.json,
-pnpm-lock.yaml and pnpm-workspace.yaml are copied to
-backups/dsh-upgrade/<timestamp>/ before pnpm runs; a failed update prints the
-exact commands that restore them and reinstall the previous node_modules. A
-profile that fails does not stop the others.
+The profile updates run after dsh, and use npm's global dsh, not a different
+dsh earlier on PATH. --no-dsh skips the upgrade and uses the dsh already on
+PATH instead. Each profile's package.json, pnpm-lock.yaml and
+pnpm-workspace.yaml are copied to backups/dsh-upgrade/<timestamp>/ before pnpm
+runs; a failed update prints the exact commands that restore them and reinstall
+the previous node_modules. A profile that fails does not stop the others.
 
 Options:
-  -n, --check       report dsh and per-profile update availability; installs
-                    and updates nothing
-      --no-dsh      skip the global dsh upgrade
-      --no-plugins  skip the profile plugin updates
-  -L, --latest      pass --latest to pnpm update: cross the ranges already in
-                    package.json (may cross major versions); not with --check
-  -h, --help        show this help and exit
+  -n, --check          report update availability; fetches, builds, installs
+                       and updates nothing
+      --no-dsh         skip the global dsh upgrade
+      --no-plugins     skip the profile plugin updates
+      --no-submodules  skip the submodule init/update
+      --no-build       skip the Rust and TUI builds
+      --no-photocraft  skip the photocraft-cli check/download
+  -L, --latest         pass --latest to pnpm update: cross the ranges already in
+                       package.json (may cross major versions); not with --check
+  -h, --help           show this help and exit
 
 Environment:
   DSH_UPGRADE_DSH_SPEC      npm spec (default @deepseek-ai/dsh@latest)
@@ -143,28 +186,34 @@ Environment:
   DSH_UPGRADE_HOMES_ROOT    DSH homes root (default <repo>/dsh-home)
   DSH_UPGRADE_BACKUP_ROOT   profile manifest backups
                             (default <repo>/backups/dsh-upgrade)
+  PHOTOCRAFT_CLI            local photocraft-cli binary, installed as-is
+  PHOTOCRAFT_CLI_VERSION    photocraft-cli version (default: latest release)
 
 Scope:
+  * submodules are fast-forwarded with --ff-only; a dirty, diverged, or
+    wrongly-branched checkout is reported and skipped, never stashed,
+    merge-committed or reset. Pointer changes are left uncommitted: run push-all
+    to record them;
+  * bin/ai-bridge and bin/ma are rebuilt only when var/build/<name>.commit does
+    not match the submodule commit, the binary is missing, or the checkout is
+    dirty; a dirty build is never treated as current;
+  * link: dependencies are checked against their checkout; a dangling link is
+    a failure in a normal run (--check reports it). The trash grant plugin
+    follows its submodule and the profile update, like every other link:
+    plugin; it has no build step;
   * profiles are <homes-root>/*/profiles/* with a package.json;
   * --check runs `pnpm outdated` in each profile and changes no manifest;
-  * local `link:` plugins follow their third-party/ checkout; refresh it with
-    pull-all, not with this command;
-  * a profile that links the TUI bundle (@xmoon76/dsh-pi-tui) gets it rebuilt
-    from that checkout: its dist/ is gitignored, so a pulled source otherwise
-    boots the previous code;
-  * the Blender plugin is loaded from third-party/dsh-blender-plugin by file
-    path, so a dsh upgrade may need its rebuild;
   * an incompatible plugin is refused at boot; review the printed
     `dsh plugin ... allow-version` command before granting it;
   * stop running sessions first: `dsh plugin` locks each profile's package.json.
 
-Exit status: 0 all requested updates succeeded (or --check completed);
-1 an upgrade/check failed; 2 a usage error.
+Exit status: 0 all requested steps succeeded (or --check completed);
+1 a step failed; 2 a usage error.
 EOF
 }
 
-err() { print -u2 "dsh-upgrade: $*" }
-warn() { print -u2 "dsh-upgrade: warning: $*" }
+err() { print -u2 "$PROG: $*" }
+warn() { print -u2 "$PROG: warning: $*" }
 die() { err "$*"; exit 1 }
 
 backup_profile() {
@@ -201,19 +250,6 @@ rollback_hint() {
     fi
 }
 
-# The one profile dependency whose build product lives in the checkout rather
-# than in the profile: pnpm never rebuilds a linked source. Prints the declared
-# link target (resolved against the profile) or nothing.
-pi_tui_link_target() {
-    node -e '
-const path = require("node:path");
-const m = require(process.argv[1]);
-const v = (m.dependencies ?? {})["@xmoon76/dsh-pi-tui"];
-if (typeof v !== "string" || !v.startsWith("link:")) process.exit(0);
-process.stdout.write(path.resolve(path.dirname(process.argv[1]), v.slice(5)));
-' "$1" 2>/dev/null
-}
-
 print_outdated_json() {
     node -e '
 let data = "";
@@ -239,12 +275,643 @@ process.stdin.on("end", () => {
 '
 }
 
+# Every link: dependency of a profile, one "<package>\t<absolute target>" per
+# line. The caller checks that the target still has a package.json; a linked
+# checkout that vanished would otherwise boot from a dangling node_modules link.
+link_targets() {
+    node -e '
+const path = require("node:path");
+const m = require(process.argv[1]);
+for (const group of [m.dependencies, m.devDependencies, m.optionalDependencies]) {
+    for (const [name, v] of Object.entries(group ?? {})) {
+        if (typeof v === "string" && v.startsWith("link:")) {
+            process.stdout.write(name + "\t" + path.resolve(path.dirname(process.argv[1]), v.slice(5)) + "\n");
+        }
+    }
+}
+' "$1" 2>/dev/null
+}
+
+collect_profiles() {
+    local dir
+    local -a profile_dirs
+    profiles=()
+    profile_dirs=("$HOMES_ROOT"/*/profiles/*(/N))
+    for dir in "${profile_dirs[@]}"; do
+        if [ -f "$dir/package.json" ]; then
+            profiles+=("$dir")
+        fi
+    done
+}
+
+# strict=1 (update): a missing target is a failure. strict=0 (--check): report
+# it, because an uninitialized submodule is a "needs init" state, not a broken
+# installation yet.
+collect_links() {
+    local strict="$1"
+    local profile_dir pkg name target
+    for profile_dir in "${profiles[@]}"; do
+        pkg="$profile_dir/package.json"
+        [ -f "$pkg" ] || continue
+        while IFS=$'\t' read -r name target; do
+            [ -n "$target" ] || continue
+            if [ ! -f "$target/package.json" ]; then
+                if (( strict )); then
+                    warn "${profile_dir:h:h:t}/${profile_dir:t}: $name links to $target, which has no package.json."
+                    SUMMARY+=("link-broken ${profile_dir:h:h:t}/${profile_dir:t}:$name")
+                    DFAILED=1
+                else
+                    SUMMARY+=("link-missing ${profile_dir:h:h:t}/${profile_dir:t}:$name")
+                fi
+            fi
+            if [ "$name" = "@xmoon76/dsh-pi-tui" ]; then
+                TUI_SOURCES[$target]=1
+            fi
+        done < <(link_targets "$pkg")
+    done
+}
+
+ensure_layout() {
+    local d
+    for d in "$ROOT/var/logs/ai-bridge" "$ROOT/var/logs/ma" "$ROOT/var/build" "$ROOT/dsh-home"; do
+        if ! mkdir -p "$d"; then
+            err "could not create $d"
+            DFAILED=1
+        fi
+    done
+    chmod 700 "$ROOT/dsh-home" 2>/dev/null || warn "could not chmod 700 $ROOT/dsh-home"
+}
+
+bootstrap_checks() {
+    local s
+    [ -f "$ROOT/.env" ] || warn ".env missing — cp .env.example .env and fill it in"
+    for s in wrong-cmd wrong-cmd-subcmd; do
+        [ -x "$ROOT/bin/$s" ] || { err "bin/$s is not executable"; DFAILED=1; }
+    done
+    if [ ! -d "$ROOT/bin/wrong-cmd.d" ] || [ -z "$(ls -A "$ROOT/bin/wrong-cmd.d" 2>/dev/null)" ]; then
+        err "bin/wrong-cmd.d is empty — guard shims missing"
+        DFAILED=1
+    fi
+    case ":$PATH:" in
+        *":$ROOT/bin:"*)
+            print "bin: $ROOT/bin is on PATH"
+            ;;
+        *)
+            print "bin: add this line to ~/.zshrc, ABOVE any older copy of bin/:"
+            print ""
+            print "    export PATH=\"$ROOT/bin:\$PATH\""
+            print ""
+            ;;
+    esac
+}
+
+# ── submodules ──────────────────────────────────────────────────────────────
+collect_submodules() {
+    submodule_paths=()
+    submodule_names=()
+    [ -f "$ROOT/.gitmodules" ] || return 0
+    local entry key
+    while IFS= read -r -d $'\0' entry; do
+        key="${entry%%$'\n'*}"
+        submodule_names+=("${${key#submodule.}%.path}")
+        submodule_paths+=("${entry#*$'\n'}")
+    done < <(git -C "$ROOT" config -z --file .gitmodules --get-regexp '^submodule\..*\.path$')
+}
+
+submodule_state() { # <path> <name>
+    local name="$2" sub="$ROOT/$1" current configured branch upstream behind ahead dirty commit
+    if [ ! -e "$sub/.git" ]; then
+        print "uninitialized"
+        return 0
+    fi
+    dirty=$(git -C "$sub" status --porcelain 2>/dev/null)
+    if [ -n "$dirty" ]; then
+        print "dirty"
+        return 0
+    fi
+    commit=$(git -C "$sub" rev-parse --short HEAD 2>/dev/null)
+    current=$(git -C "$sub" symbolic-ref --short -q HEAD 2>/dev/null)
+    configured=$(git -C "$ROOT" config --file .gitmodules --get "submodule.$name.branch" 2>/dev/null)
+    [ "$configured" = "." ] && configured=$(git -C "$ROOT" symbolic-ref --short -q HEAD 2>/dev/null)
+    if [ -n "$current" ] && [ -n "$configured" ] && [ "$current" != "$configured" ]; then
+        print "on '$current', configured '$configured'"
+        return 0
+    fi
+    branch="${current:-$configured}"
+    if [ -z "$branch" ]; then
+        print "detached at ${commit:-?} (no configured branch)"
+        return 0
+    fi
+    if git -C "$sub" rev-parse --verify -q "refs/remotes/origin/$branch" >/dev/null 2>&1; then
+        upstream="origin/$branch"
+    else
+        upstream=$(git -C "$sub" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)
+        if [ -z "$upstream" ]; then
+            print "no origin/$branch"
+            return 0
+        fi
+    fi
+    behind=$(git -C "$sub" rev-list --count "HEAD..$upstream" 2>/dev/null)
+    ahead=$(git -C "$sub" rev-list --count "$upstream..HEAD" 2>/dev/null)
+    behind=${behind:-0}
+    ahead=${ahead:-0}
+    if (( behind > 0 && ahead > 0 )); then
+        print "diverged (ahead $ahead, behind $behind) vs $upstream"
+    elif (( behind > 0 )); then
+        print "behind $behind vs $upstream"
+    elif (( ahead > 0 )); then
+        print "ahead $ahead vs $upstream"
+    else
+        print "current ($branch)"
+    fi
+}
+
+check_submodules() {
+    if ! command -v git >/dev/null 2>&1; then
+        err "git is not on PATH; submodule state cannot be checked."
+        DFAILED=1
+        return 1
+    fi
+    collect_submodules
+    if (( ${#submodule_paths} == 0 )); then
+        print "submodules: none"
+        return 0
+    fi
+    local i subpath state
+    print "submodule state (against the last fetch):"
+    for (( i = 1; i <= ${#submodule_paths}; i++ )); do
+        subpath="${submodule_paths[$i]}"
+        state=$(submodule_state "$subpath" "${submodule_names[$i]}")
+        print "  $subpath: $state"
+    done
+    print "note: behind/ahead is measured against the last fetch; --check does not fetch."
+}
+
+update_submodules() {
+    if ! command -v git >/dev/null 2>&1; then
+        err "git is not on PATH; submodules were not updated."
+        DFAILED=1
+        return 1
+    fi
+    # The launchers route git through the guard, which blocks pull/merge/reset
+    # in an agent tool shell. Moving a submodule pointer is a human action, so
+    # do not attempt a workaround: still initialize missing checkouts (allowed),
+    # but leave every initialized checkout at its recorded commit and name the
+    # constraint. The operator can run this command from a normal shell.
+    local guarded=0
+    if [[ "$(command -v git 2>/dev/null)" == */wrong-cmd.d/git ]]; then
+        guarded=1
+        warn "git is routed through the suite guard; submodules will be initialized but not updated in this session."
+        warn "  run $PROG from a normal shell to move their pointers."
+    fi
+    collect_submodules
+    if (( ${#submodule_paths} == 0 )); then
+        print "submodules: none"
+        return 0
+    fi
+    git -C "$ROOT" submodule sync --recursive >/dev/null 2>&1 \
+        || warn "git submodule sync failed; continuing with the existing URLs."
+    local i subpath name sub status_line old new configured current_branch dirty
+    local updated=0 skipped=0 failed=0 moved=0
+    for (( i = 1; i <= ${#submodule_paths}; i++ )); do
+        subpath="${submodule_paths[$i]}"
+        name="${submodule_names[$i]}"
+        sub="$ROOT/$subpath"
+        status_line=$(git -C "$ROOT" submodule status -- "$subpath" 2>/dev/null)
+        if [ -z "$status_line" ]; then
+            warn "submodule $subpath is not registered in the index; skipping."
+            failed=$((failed + 1))
+            DFAILED=1
+            continue
+        fi
+        case "$status_line" in
+            -*)
+                print "  init: $subpath"
+                if ! git -C "$ROOT" submodule update --init --recursive -- "$subpath"; then
+                    err "could not initialize submodule $subpath"
+                    failed=$((failed + 1))
+                    DFAILED=1
+                    continue
+                fi
+                ;;
+        esac
+        if [ ! -e "$sub/.git" ]; then
+            err "submodule $subpath is still missing after init"
+            failed=$((failed + 1))
+            DFAILED=1
+            continue
+        fi
+        if [ -f "$sub/.gitmodules" ]; then
+            git -C "$sub" submodule update --init --recursive >/dev/null 2>&1 \
+                || warn "could not initialize nested submodules in $subpath."
+        fi
+        if ! dirty=$(git -C "$sub" status --porcelain 2>/dev/null); then
+            warn "could not inspect submodule $subpath; skipping."
+            SUMMARY+=("submodule-status-failed $subpath")
+            failed=$((failed + 1))
+            DFAILED=1
+            continue
+        fi
+        if [ -n "$dirty" ]; then
+            warn "submodule $subpath has local changes; skipping the update."
+            SUMMARY+=("submodule-dirty $subpath")
+            skipped=$((skipped + 1))
+            DFAILED=1
+            continue
+        fi
+        if (( guarded )); then
+            SUMMARY+=("submodule-guarded $subpath")
+            skipped=$((skipped + 1))
+            continue
+        fi
+        old=$(git -C "$sub" rev-parse HEAD 2>/dev/null)
+        configured=$(git -C "$ROOT" config --file .gitmodules --get "submodule.$name.branch" 2>/dev/null)
+        [ "$configured" = "." ] && configured=$(git -C "$ROOT" symbolic-ref --short -q HEAD 2>/dev/null)
+        if [ -z "$configured" ]; then
+            warn "submodule $subpath has no configured branch; skipping."
+            SUMMARY+=("submodule-no-branch $subpath")
+            skipped=$((skipped + 1))
+            DFAILED=1
+            continue
+        fi
+        current_branch=$(git -C "$sub" symbolic-ref --short -q HEAD 2>/dev/null)
+        if [ -n "$current_branch" ] && [ "$current_branch" != "$configured" ]; then
+            warn "submodule $subpath is on '$current_branch', not its configured '$configured'; skipping."
+            SUMMARY+=("submodule-branch $subpath")
+            skipped=$((skipped + 1))
+            DFAILED=1
+            continue
+        fi
+        if ! git -C "$sub" fetch --prune origin >/dev/null 2>&1; then
+            warn "could not fetch submodule $subpath; skipping."
+            SUMMARY+=("submodule-fetch-failed $subpath")
+            failed=$((failed + 1))
+            DFAILED=1
+            continue
+        fi
+        if ! git -C "$sub" rev-parse --verify -q "refs/remotes/origin/$configured" >/dev/null 2>&1; then
+            warn "submodule $subpath has no origin/$configured; skipping."
+            SUMMARY+=("submodule-no-branch $subpath")
+            skipped=$((skipped + 1))
+            DFAILED=1
+            continue
+        fi
+        if ! git -C "$sub" merge-base --is-ancestor HEAD "origin/$configured" 2>/dev/null; then
+            warn "submodule $subpath is at a commit not on origin/$configured; skipping."
+            SUMMARY+=("submodule-diverged $subpath")
+            skipped=$((skipped + 1))
+            DFAILED=1
+            continue
+        fi
+        # --ff-only leaves a diverged checkout exactly where it was: no merge
+        # commit, no rebase state, and no branch switch. A detached checkout
+        # stays detached; an attached one stays on its configured branch.
+        if ! git -C "$sub" merge --ff-only "origin/$configured" >/dev/null 2>&1; then
+            warn "could not fast-forward submodule $subpath to origin/$configured; skipping."
+            SUMMARY+=("submodule-diverged $subpath")
+            skipped=$((skipped + 1))
+            DFAILED=1
+            continue
+        fi
+        new=$(git -C "$sub" rev-parse HEAD 2>/dev/null)
+        if [ "$old" = "$new" ]; then
+            print "  current: $subpath (${new[1,12]})"
+        else
+            print "  updated: $subpath ${old[1,12]} -> ${new[1,12]}"
+            updated=$((updated + 1))
+            moved=1
+        fi
+    done
+    print "submodules: $updated updated, $skipped skipped, $failed failed"
+    if (( moved )); then
+        SUBMODULES_MOVED=1
+        print "note: submodule pointers moved; run push-all to record them (this command never commits)."
+    fi
+}
+
+# ── Rust binaries ───────────────────────────────────────────────────────────
+# The stamp records the submodule commit a binary was built from. A clean
+# checkout at the same commit plus an executable binary means cargo can be
+# skipped entirely; a dirty checkout is never skipped, because its content can
+# change without the commit changing. A dirty build writes "<commit>+dirty" so a
+# later clean checkout at that commit still rebuilds.
+rust_state() { # <subdir> <binary>; prints current or the reason a build is due
+    local subdir="$1" name="$2"
+    local sub="$ROOT/third-party/$subdir" bin="$ROOT/bin/$name" stamp="$ROOT/var/build/$name.commit"
+    local commit dirty recorded
+    [ -f "$sub/Cargo.toml" ] || { print "no Cargo.toml"; return 0; }
+    [ -x "$bin" ] || { print "binary missing"; return 0; }
+    commit=$(git -C "$sub" rev-parse HEAD 2>/dev/null) || commit=""
+    [ -n "$commit" ] || { print "no git commit"; return 0; }
+    if ! dirty=$(git -C "$sub" status --porcelain 2>/dev/null); then
+        print "worktree state unknown"
+        return 0
+    fi
+    [ -z "$dirty" ] || { print "worktree dirty"; return 0; }
+    if [ ! -f "$stamp" ]; then
+        print "no build stamp"
+        return 0
+    fi
+    recorded=$(cat "$stamp" 2>/dev/null)
+    if [ "$recorded" != "$commit" ]; then
+        print "commit ${recorded:-unknown} != $commit"
+        return 0
+    fi
+    print "current"
+}
+
+write_rust_stamp() { # <stamp> <value>
+    local stamp="$1" value="$2" tmp
+    mkdir -p "${stamp:h}" 2>/dev/null || return 1
+    tmp="$stamp.tmp.$$"
+    print -r -- "$value" > "$tmp" || return 1
+    mv "$tmp" "$stamp" || return 1
+    return 0
+}
+
+build_rust() { # <subdir> <binary>
+    local subdir="$1" name="$2"
+    local sub="$ROOT/third-party/$subdir" bin="$ROOT/bin/$name" stamp="$ROOT/var/build/$name.commit"
+    local state commit dirty stamp_value
+    state=$(rust_state "$subdir" "$name")
+    if [ "$state" = current ]; then
+        print "rust $name: current ($(git -C "$sub" rev-parse --short HEAD 2>/dev/null))"
+        SUMMARY+=("rust-current $name")
+        return 0
+    fi
+    if [ "$MODE" = check ]; then
+        print "rust $name: needs a build ($state)"
+        SUMMARY+=("rust-stale $name: $state")
+        return 0
+    fi
+    if [ ! -f "$sub/Cargo.toml" ]; then
+        err "missing $sub/Cargo.toml — submodule not checked out?"
+        SUMMARY+=("rust-failed $name")
+        DFAILED=1
+        return 1
+    fi
+    if ! command -v cargo >/dev/null 2>&1; then
+        err "cargo not found (rustup.rs) — needed to build $name"
+        SUMMARY+=("rust-failed $name")
+        DFAILED=1
+        return 1
+    fi
+    # Invalidate the old stamp BEFORE the build: a failed build or a failed
+    # final stamp write must not leave a stale clean stamp next to a binary that
+    # came from dirty sources.
+    if ! write_rust_stamp "$stamp" "unknown"; then
+        warn "could not invalidate the build stamp $stamp; a failed build could be mistaken for current."
+    fi
+    print ""
+    print "==> building $name ($state)"
+    if ! cargo build --release --manifest-path "$sub/Cargo.toml"; then
+        err "cargo build failed for $name; the previous binary is kept."
+        SUMMARY+=("rust-failed $name")
+        DFAILED=1
+        return 1
+    fi
+    if [ ! -f "$sub/target/release/$name" ]; then
+        err "cargo reported success, but $sub/target/release/$name is missing."
+        SUMMARY+=("rust-failed $name")
+        DFAILED=1
+        return 1
+    fi
+    if ! install -m 0755 "$sub/target/release/$name" "$bin"; then
+        err "could not install $bin"
+        SUMMARY+=("rust-failed $name")
+        DFAILED=1
+        return 1
+    fi
+    commit=$(git -C "$sub" rev-parse HEAD 2>/dev/null) || commit=""
+    if [ -z "$commit" ]; then
+        stamp_value="unknown"
+    elif ! dirty=$(git -C "$sub" status --porcelain 2>/dev/null); then
+        stamp_value="unknown"
+    elif [ -n "$dirty" ]; then
+        stamp_value="$commit+dirty"
+    else
+        stamp_value="$commit"
+    fi
+    if write_rust_stamp "$stamp" "$stamp_value"; then
+        print "rust $name: built ($stamp_value)"
+        SUMMARY+=("rust-built $name")
+    else
+        err "could not write the build stamp $stamp; the next run will rebuild."
+        SUMMARY+=("rust-built $name (stamp write failed)")
+        DFAILED=1
+    fi
+    print "  cleaning $sub/target"
+    cargo clean --manifest-path "$sub/Cargo.toml" >/dev/null 2>&1 \
+        || warn "cargo clean failed for $name (target/ left in place)."
+    return 0
+}
+
+# ── TUI build ───────────────────────────────────────────────────────────────
+# The default checkout is always included: a fresh clone has no profiles yet,
+# but the launchers link that checkout (ADR-0013), so dist/ must exist. Profile
+# links add any other checkout they point at. The helper is a stat pass while
+# dist/ is current, and restores the previous build on failure.
+build_tui() {
+    local src rc
+    local default_tui="$ROOT/third-party/dsh-pi-tui"
+    if [ -f "$default_tui/package.json" ]; then
+        TUI_SOURCES[$default_tui]=1
+    fi
+    if (( ${#TUI_SOURCES} == 0 )); then
+        warn "no dsh-pi-tui checkout at $default_tui; launchers fall back to the published package."
+        SUMMARY+=("tui-missing")
+        return 0
+    fi
+    for src in "${(@k)TUI_SOURCES}"; do
+        print ""
+        print "==> tui: $src"
+        if [ "$MODE" = check ]; then
+            "$SCRIPT_DIR/dsh-pi-tui-build" --check "$src"
+            rc=$?
+            if (( rc == 0 )); then
+                SUMMARY+=("tui-current $src")
+            elif (( rc == 1 )); then
+                SUMMARY+=("tui-stale   $src")
+            else
+                SUMMARY+=("check-failed $src")
+                DFAILED=1
+            fi
+        elif "$SCRIPT_DIR/dsh-pi-tui-build" "$src"; then
+            SUMMARY+=("tui-ok      $src")
+        else
+            err "the dsh-pi-tui at $src could not be rebuilt; profiles using it keep the previous build."
+            SUMMARY+=("tui-failed  $src")
+            DFAILED=1
+        fi
+    done
+}
+
+# ── photocraft-cli ──────────────────────────────────────────────────────────
+cleanup_photocraft_tmp() {
+    if [ -n "$PHOTOCRAFT_TMP" ] && [ -d "$PHOTOCRAFT_TMP" ]; then
+        if [ -x "$ROOT/bin/trash" ]; then
+            if ! "$ROOT/bin/trash" "$PHOTOCRAFT_TMP" >/dev/null 2>&1; then
+                warn "could not move $PHOTOCRAFT_TMP to the trash; left under tmp/."
+            fi
+        else
+            warn "bin/trash is missing; left $PHOTOCRAFT_TMP under tmp/."
+        fi
+        PHOTOCRAFT_TMP=""
+    fi
+    return 0
+}
+trap cleanup_photocraft_tmp EXIT
+
+resolve_photocraft_version() {
+    local final
+    final=$(curl -fsSIL --max-time 25 \
+                --retry 3 --retry-delay 2 --retry-all-errors \
+                -o /dev/null -w '%{url_effective}' \
+                "https://github.com/storytold/photocraft/releases/latest" 2>/dev/null) || return 1
+    case "$final" in
+        */releases/tag/v[0-9]*) printf '%s\n' "${final##*/releases/tag/v}" ;;
+        *) return 1 ;;
+    esac
+}
+
+install_photocraft() {
+    local want="$PHOTOCRAFT_VERSION" have="" os url found
+    os=$(uname -s)
+    if [ -n "$PHOTOCRAFT_BIN" ]; then
+        if [ ! -f "$PHOTOCRAFT_BIN" ] || [ ! -x "$PHOTOCRAFT_BIN" ]; then
+            err "PHOTOCRAFT_CLI=$PHOTOCRAFT_BIN is not an executable file"
+            SUMMARY+=("photocraft-failed")
+            DFAILED=1
+            return 1
+        fi
+        if [ -f "$ROOT/bin/photocraft-cli" ] && [ "$PHOTOCRAFT_BIN" -ef "$ROOT/bin/photocraft-cli" ]; then
+            print "photocraft-cli: already installed from PHOTOCRAFT_CLI"
+            SUMMARY+=("photocraft-current")
+            return 0
+        fi
+        if [ "$MODE" = check ]; then
+            print "photocraft-cli: would install from PHOTOCRAFT_CLI=$PHOTOCRAFT_BIN (--check)"
+            SUMMARY+=("photocraft-local")
+            return 0
+        fi
+        print "photocraft-cli: installing from PHOTOCRAFT_CLI=$PHOTOCRAFT_BIN"
+        if ! install -m 0755 "$PHOTOCRAFT_BIN" "$ROOT/bin/photocraft-cli"; then
+            err "could not install bin/photocraft-cli from $PHOTOCRAFT_BIN"
+            SUMMARY+=("photocraft-failed")
+            DFAILED=1
+            return 1
+        fi
+        print "photocraft-cli -> bin/photocraft-cli ($("$ROOT/bin/photocraft-cli" --version 2>/dev/null || print 'version unknown'))"
+        SUMMARY+=("photocraft-installed")
+        return 0
+    fi
+    if [ -x "$ROOT/bin/photocraft-cli" ]; then
+        have=$("$ROOT/bin/photocraft-cli" --version 2>/dev/null | awk '{print $2}') || have=""
+    fi
+    if [ "$os" != "Darwin" ]; then
+        if [ -n "$have" ]; then
+            print "photocraft-cli: $have present (no upstream $os build — leaving it as is)"
+        elif [ -e "$ROOT/bin/photocraft-cli" ]; then
+            warn "bin/photocraft-cli does not run on $os — upstream ships a macOS-only CLI"
+        else
+            print "photocraft-cli: no $os build upstream — skipped (optional: PHOTOCRAFT_CLI=/path/to/photocraft-cli)"
+        fi
+        SUMMARY+=("photocraft-skipped")
+        return 0
+    fi
+    if [ "$MODE" = check ]; then
+        print "photocraft-cli: ${have:-not installed} (latest check skipped in --check)"
+        SUMMARY+=("photocraft-${have:-missing}")
+        return 0
+    fi
+    if [ -z "$want" ]; then
+        print "photocraft-cli: resolving the latest release"
+        want=$(resolve_photocraft_version) || {
+            err "could not resolve the latest photocraft release — set PHOTOCRAFT_CLI_VERSION=x.y.z and re-run"
+            SUMMARY+=("photocraft-failed")
+            DFAILED=1
+            return 1
+        }
+    fi
+    if [ "$have" = "$want" ]; then
+        print "photocraft-cli: $want already installed"
+        SUMMARY+=("photocraft-current")
+        return 0
+    fi
+    if ! command -v curl >/dev/null 2>&1; then
+        err "curl not found"
+        SUMMARY+=("photocraft-failed")
+        DFAILED=1
+        return 1
+    fi
+    if ! command -v unzip >/dev/null 2>&1; then
+        err "unzip not found"
+        SUMMARY+=("photocraft-failed")
+        DFAILED=1
+        return 1
+    fi
+    if ! mkdir -p "$ROOT/tmp"; then
+        err "could not create $ROOT/tmp for the download"
+        SUMMARY+=("photocraft-failed")
+        DFAILED=1
+        return 1
+    fi
+    PHOTOCRAFT_TMP=$(mktemp -d "$ROOT/tmp/photocraft.XXXXXX") || {
+        err "could not create a scratch directory under $ROOT/tmp"
+        SUMMARY+=("photocraft-failed")
+        DFAILED=1
+        return 1
+    }
+    url="https://github.com/storytold/photocraft/releases/download/v${want}/photocraft-cli-${want}-macos-universal.zip"
+    print "photocraft-cli: fetching $want"
+    if ! curl -fL --progress-bar \
+            --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 20 \
+            "$url" -o "$PHOTOCRAFT_TMP/pc.zip"; then
+        err "could not fetch $url — put a photocraft-cli ${want} binary at bin/photocraft-cli and re-run"
+        SUMMARY+=("photocraft-failed")
+        DFAILED=1
+        cleanup_photocraft_tmp
+        return 1
+    fi
+    if ! unzip -q "$PHOTOCRAFT_TMP/pc.zip" -d "$PHOTOCRAFT_TMP/x"; then
+        err "could not unzip the photocraft-cli release archive"
+        SUMMARY+=("photocraft-failed")
+        DFAILED=1
+        cleanup_photocraft_tmp
+        return 1
+    fi
+    found=$(find "$PHOTOCRAFT_TMP/x" -type f -name 'photocraft-cli' -perm -u+x | head -1)
+    [ -n "$found" ] || found=$(find "$PHOTOCRAFT_TMP/x" -type f -name 'photocraft-cli' | head -1)
+    if [ -z "$found" ]; then
+        err "photocraft-cli not found inside the release zip"
+        SUMMARY+=("photocraft-failed")
+        DFAILED=1
+        cleanup_photocraft_tmp
+        return 1
+    fi
+    if ! install -m 0755 "$found" "$ROOT/bin/photocraft-cli"; then
+        err "could not install bin/photocraft-cli from the release archive"
+        SUMMARY+=("photocraft-failed")
+        DFAILED=1
+        cleanup_photocraft_tmp
+        return 1
+    fi
+    print "photocraft-cli -> bin/photocraft-cli ($("$ROOT/bin/photocraft-cli" --version 2>/dev/null || print 'version unknown'))"
+    SUMMARY+=("photocraft-installed")
+    cleanup_photocraft_tmp
+    return 0
+}
+
+# ── argument parsing ────────────────────────────────────────────────────────
 while (( $# )); do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         -n|--check) MODE=check ;;
         --no-dsh) DO_DSH=0 ;;
         --no-plugins) DO_PLUGINS=0 ;;
+        --no-submodules) DO_SUBMODULES=0 ;;
+        --no-build) DO_BUILD=0 ;;
+        --no-photocraft) DO_PHOTOCRAFT=0 ;;
         -L|--latest) LATEST=1 ;;
         --)
             shift
@@ -269,8 +936,8 @@ while (( $# )); do
     shift
 done
 
-if (( ! DO_DSH && ! DO_PLUGINS )); then
-    err "nothing to do: --no-dsh and --no-plugins were both given"
+if (( ! DO_DSH && ! DO_PLUGINS && ! DO_SUBMODULES && ! DO_BUILD && ! DO_PHOTOCRAFT )); then
+    err "nothing to do: every step is disabled"
     exit 2
 fi
 if (( LATEST )) && [ "$MODE" = check ]; then
@@ -282,8 +949,11 @@ if (( LATEST )) && (( ! DO_PLUGINS )); then
     exit 2
 fi
 
-command -v node >/dev/null 2>&1 || die "node is not on PATH; dsh itself needs Node.js"
-print "node: $(node --version 2>/dev/null)"
+# ── preflight ───────────────────────────────────────────────────────────────
+if (( DO_DSH || DO_PLUGINS || DO_BUILD )); then
+    command -v node >/dev/null 2>&1 || die "node is not on PATH; dsh itself needs Node.js"
+    print "node: $(node --version 2>/dev/null)"
+fi
 if (( DO_DSH )); then
     command -v npm >/dev/null 2>&1 || die "npm is not on PATH; it is needed to upgrade dsh"
     print "npm:  $(npm --version 2>/dev/null)"
@@ -298,15 +968,62 @@ if (( DO_PLUGINS )); then
     # first thing to check when a store or lockfile complaint looks impossible.
     print "pnpm: $(pnpm --version 2>/dev/null)"
 fi
+if (( DO_SUBMODULES )) && ! command -v git >/dev/null 2>&1; then
+    warn "git is not on PATH; submodules were not updated and binary stamps fall back to rebuilding."
+    DO_SUBMODULES=0
+    DFAILED=1
+fi
+
+collect_profiles
 
 if command -v dsh >/dev/null 2>&1; then
     DSH_BEFORE=$(dsh --version 2>/dev/null | head -1)
 fi
 
 if [ "$MODE" = update ]; then
+    ensure_layout
+fi
+
+# ── submodules ──────────────────────────────────────────────────────────────
+if (( DO_SUBMODULES )); then
+    if [ "$MODE" = check ]; then
+        check_submodules
+    else
+        print ""
+        print "==> submodules"
+        update_submodules
+    fi
+fi
+
+# ── linked local sources ────────────────────────────────────────────────────
+# Collected after the submodule pass so a freshly initialized checkout is not
+# reported as a dangling link, and before the profile step so a broken link is
+# named before pnpm starts.
+if (( DO_PLUGINS || DO_BUILD )); then
+    if [ "$MODE" = check ]; then
+        collect_links 0
+    else
+        collect_links 1
+    fi
+fi
+
+# ── local build products ────────────────────────────────────────────────────
+if (( DO_BUILD )); then
+    build_rust ai-bridge ai-bridge
+    build_rust micro-agent ma
+    build_tui
+fi
+if (( DO_PHOTOCRAFT )); then
+    print ""
+    print "==> photocraft-cli"
+    install_photocraft
+fi
+
+# ── dsh ─────────────────────────────────────────────────────────────────────
+if [ "$MODE" = update ]; then
     if (( ! DO_DSH )); then
-        warn "the dsh upgrade is skipped; plugin updates resolve against the current dsh"
         if (( DO_PLUGINS )); then
+            warn "the dsh upgrade is skipped; plugin updates resolve against the current dsh"
             DSH_CMD="$(command -v dsh 2>/dev/null || true)"
             if [ -z "$DSH_CMD" ]; then
                 err "dsh is not on PATH; its profiles cannot be updated."
@@ -373,14 +1090,6 @@ if (( DO_PLUGINS )) && [ "$MODE" = update ] && [ -z "$DSH_CMD" ]; then
     exit 1
 fi
 
-profile_dirs=("$HOMES_ROOT"/*/profiles/*(/N))
-profiles=()
-for dir in "${profile_dirs[@]}"; do
-    if [ -f "$dir/package.json" ]; then
-        profiles+=("$dir")
-    fi
-done
-
 if (( DO_PLUGINS )); then
     if (( ${#profiles} == 0 )); then
         if (( HOMES_ROOT_EXPLICIT )); then
@@ -408,10 +1117,6 @@ if (( DO_PLUGINS )); then
         label="$home/$profile"
         print ""
         print "==> $label"
-
-        # Collected before the mode split: --check reports the build state too.
-        pi_tui_link=$(pi_tui_link_target "$profile_dir/package.json")
-        [ -n "$pi_tui_link" ] && PI_TUI_LINKS[$pi_tui_link]=1
 
         if [ "$MODE" = check ]; then
             check_json=$(cd "$profile_dir" && pnpm outdated --format=json)
@@ -503,42 +1208,10 @@ if (( DO_PLUGINS )); then
     done
 fi
 
-# ── linked local sources ────────────────────────────────────────────────────
-# A linked bundle is the one dependency pnpm cannot refresh: its build product
-# lives in the checkout, not in the profile, and the checkout's dist/ is
-# gitignored. Pulling the sources is pull-all's job (moving a submodule commit
-# here would change the superproject's git state); rebuilding them is ours. The
-# helper is a no-op while dist/ is newer than the sources, so the common case is
-# a stat pass per distinct checkout, not a build.
-if (( DO_PLUGINS && ${#PI_TUI_LINKS} )); then
-    for pi_tui_source in "${(@k)PI_TUI_LINKS}"; do
-        print ""
-        print "==> linked @xmoon76/dsh-pi-tui: $pi_tui_source"
-        if [ "$MODE" = check ]; then
-            # 0 current, 1 rebuild due, anything else is a broken checkout — which
-            # must fail the check rather than masquerade as "just stale".
-            "$SCRIPT_DIR/dsh-pi-tui-build" --check "$pi_tui_source"
-            rc=$?
-            if (( rc == 0 )); then
-                SUMMARY+=("tui-current  $pi_tui_source")
-            elif (( rc == 1 )); then
-                SUMMARY+=("tui-stale    $pi_tui_source")
-            else
-                SUMMARY+=("check-failed $pi_tui_source")
-                DFAILED=1
-            fi
-        elif "$SCRIPT_DIR/dsh-pi-tui-build" "$pi_tui_source"; then
-            SUMMARY+=("tui-ok       $pi_tui_source")
-        else
-            err "the linked dsh-pi-tui at $pi_tui_source could not be rebuilt; profiles using it keep the previous build."
-            SUMMARY+=("tui-failed   $pi_tui_source")
-            DFAILED=1
-        fi
-    done
-fi
+bootstrap_checks
 
 print ""
-print "=== dsh-upgrade summary ==="
+print "=== $PROG summary ==="
 if (( DO_DSH )); then
     if [ "$MODE" = update ]; then
         print "dsh:     ${DSH_NPM_BEFORE:-not installed} -> ${DSH_AFTER:-unknown} (${DSH_CMD:-not on PATH})"
@@ -553,13 +1226,13 @@ if (( DO_PLUGINS )); then
     if [ "$MODE" = update ] && (( ${#profiles} > 0 )); then
         print "backups: $BACKUP_ROOT/$STAMP"
     fi
-    if (( ${#SUMMARY} )); then
-        print -l -- "${SUMMARY[@]}"
-    else
-        print "profiles: none"
-    fi
 else
     print "plugins: skipped (--no-plugins)"
+fi
+if (( ${#SUMMARY} )); then
+    print -l -- "${SUMMARY[@]}"
+elif (( DO_PLUGINS )); then
+    print "profiles: none"
 fi
 
 if [ "$MODE" = update ]; then
@@ -567,12 +1240,13 @@ if [ "$MODE" = update ]; then
         print ""
         print "rollback dsh: npm install -g --allow-scripts=$ALLOW_SCRIPTS @deepseek-ai/dsh@$DSH_NPM_BEFORE"
     fi
-    if (( DO_PLUGINS )); then
-        print ""
-        print "note: link: plugins follow their third-party/ checkout; pull-all refreshes it, and the linked TUI bundle is rebuilt here whenever its build is stale."
-        print "note: the Blender plugin loads from third-party/dsh-blender-plugin by path; rebuild it after a dsh upgrade."
-        print "note: an incompatible plugin is refused at boot; review dsh's allow-version command before granting it."
+    print ""
+    if (( SUBMODULES_MOVED )); then
+        print "note: submodule pointers moved by this run are not committed; run push-all to record them."
     fi
+    print "note: link: plugins follow their third-party/ checkout; a dangling link fails the run instead of booting an old copy."
+    print "note: the Blender plugin loads from third-party/dsh-blender-plugin by path; rebuild it after a dsh upgrade."
+    print "note: an incompatible plugin is refused at boot; review dsh's allow-version command before granting it."
 fi
 
 if (( DFAILED )); then
