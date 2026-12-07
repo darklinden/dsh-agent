@@ -64,13 +64,20 @@
 # .env variables (shared file with ccc; DDD_* for the route, TAVILY_API_KEY
 # for the MCP row):
 #   DDD_BASE_URL         required. Endpoint root, any http(s) host — local
-#                        gateway or direct upstream — e.g. http://127.0.0.1:18650
+#                        gateway or direct upstream — e.g. http://127.0.0.1:18650.
 #   DDD_AUTH_TOKEN       required. The endpoint's inbound auth token (any
 #                        non-empty value when the endpoint requires no auth)
-#   DDD_MODEL            required. Upstream model id
-#   DDD_CONTEXT_WINDOW   optional. Model context window in tokens
-#                        (default 1048576; pi-ai would otherwise fall back to
-#                        its 262144 default for a hand-declared model)
+#   DDD_MODEL            required. Client-side model id. When the endpoint
+#                        forces a model (ai-bridge does), this value labels the
+#                        session rather than selecting the remote model.
+#   DDD_CONTEXT_WINDOW   optional. Fallback only: at launch the endpoint's
+#                        GET /v1/models supplies the window for the current
+#                        model (max_input_tokens, or a gateway-spelled alias).
+#                        A value here is used only when that lookup yields
+#                        nothing; the final default is 262144, pi-ai's own
+#                        default for a hand-declared model (under-reporting
+#                        wastes capacity, over-reporting fails mid-conversation
+#                        upstream).
 #   DDD_PROTOCOL         optional. anthropic-messages (default) |
 #                        openai-completions | openai-responses
 #   TAVILY_API_KEY       optional. Tavily MCP key for the mcp-tavily row
@@ -180,14 +187,52 @@ require_var DDD_BASE_URL
 require_var DDD_AUTH_TOKEN
 require_var DDD_MODEL
 
-DDD_CONTEXT_WINDOW="${DDD_CONTEXT_WINDOW:-1048576}"
-case "$DDD_CONTEXT_WINDOW" in
-    ''|*[!0-9]*)
-        die "DDD_CONTEXT_WINDOW must be a positive integer of tokens (got: $DDD_CONTEXT_WINDOW)."
-        ;;
-esac
-[ "$DDD_CONTEXT_WINDOW" -gt 0 ] \
-    || die "DDD_CONTEXT_WINDOW must be greater than 0 (got: $DDD_CONTEXT_WINDOW)."
+# ── context window: discover it from the endpoint's model list ─────────────
+# The launcher already knows the endpoint (DDD_BASE_URL) and the model label
+# (DDD_MODEL); both protocols expose a model list next to the completions path:
+#   anthropic-messages  <root>/v1/models
+#   openai-*            <base>/models
+# Anthropic documents the context window as max_input_tokens; OpenAI's list has
+# no window at all, so ai-bridge adds the same field (ADR-0015). Common gateway
+# spellings are accepted too (context_window, context_length, max_model_len).
+# A gateway that forces its own model (ai-bridge does) may list an id different
+# from DDD_MODEL, which is only a client-side label — a single-entry list is
+# therefore accepted as well. Multiple entries with no match are not guessed.
+#
+# Precedence: model metadata -> DDD_CONTEXT_WINDOW -> 262144 (pi-ai's own
+# default). The request is one bounded GET at launch; a 4xx, a timeout, an
+# unfamiliar body or a missing curl/jq just falls through and never fails the
+# boot (a black-holed endpoint can delay it by up to the 3 s cap).
+model_context_window() {
+    local url=$1 body
+    command -v curl >/dev/null 2>&1 || return 1
+    command -v jq   >/dev/null 2>&1 || return 1
+    # limit=1000 spans Anthropic's default page of 20; other gateways ignore it.
+    if [ "$DDD_PROTOCOL" = "anthropic-messages" ]; then
+        body="$(curl -fsS --connect-timeout 1 --max-time 3 --get \
+            --data-urlencode 'limit=1000' \
+            -H "x-api-key: $DDD_AUTH_TOKEN" \
+            -H 'anthropic-version: 2023-06-01' \
+            "$url" 2>/dev/null)" || return 1
+    else
+        body="$(curl -fsS --connect-timeout 1 --max-time 3 \
+            -H "Authorization: Bearer $DDD_AUTH_TOKEN" \
+            "$url" 2>/dev/null)" || return 1
+    fi
+    [ -n "$body" ] || return 1
+    print -r -- "$body" | jq -er --arg id "$DDD_MODEL" '
+        (.data // []) as $models
+        | ([$models[] | select(.id == $id)][0]
+           // (if ($models | length) == 1 then $models[0] else empty end)) as $model
+        | ([$model.max_input_tokens,
+            $model.context_window,
+            $model.context_length,
+            $model.top_provider.context_length,
+            $model.max_model_len]
+           | map(select((type == "number") and (. > 0) and (. == floor)))
+           | .[0]) // empty
+    ' 2>/dev/null
+}
 
 DDD_PROTOCOL="${DDD_PROTOCOL:-anthropic-messages}"
 case "$DDD_PROTOCOL" in
@@ -197,15 +242,46 @@ case "$DDD_PROTOCOL" in
         ;;
 esac
 
+# Normalize once, before discovery: Anthropic posts <root>/v1/messages and
+# OpenAI posts <base>/chat/completions, so the base differs by exactly /v1.
 DDD_BASE_URL="${DDD_BASE_URL%/}"
 if [ "$DDD_PROTOCOL" = "anthropic-messages" ]; then
     DDD_BASE_URL="${DDD_BASE_URL%/v1}"
+    MODELS_URL="$DDD_BASE_URL/v1/models"
 else
     case "$DDD_BASE_URL" in
         */v1) ;;
         *) DDD_BASE_URL="$DDD_BASE_URL/v1" ;;
     esac
+    MODELS_URL="$DDD_BASE_URL/models"
 fi
+
+CONTEXT_SOURCE=""
+CONTEXT_ENV="${DDD_CONTEXT_WINDOW:-}"
+CONTEXT_WINDOW=""
+if CONTEXT_WINDOW="$(model_context_window "$MODELS_URL")"; then
+    CONTEXT_SOURCE="GET /v1/models"
+    if [ -n "$CONTEXT_ENV" ] && [ "$CONTEXT_ENV" != "$CONTEXT_WINDOW" ]; then
+        echo "Context: $MODELS_URL reports $CONTEXT_WINDOW; ignoring DDD_CONTEXT_WINDOW=$CONTEXT_ENV." >&2
+    fi
+    DDD_CONTEXT_WINDOW="$CONTEXT_WINDOW"
+elif [ -n "$CONTEXT_ENV" ]; then
+    DDD_CONTEXT_WINDOW="$CONTEXT_ENV"
+    CONTEXT_SOURCE="DDD_CONTEXT_WINDOW"
+else
+    DDD_CONTEXT_WINDOW=262144
+    CONTEXT_SOURCE="default"
+    echo "Context: WARNING — no context window from $MODELS_URL for model '$DDD_MODEL'; using the $DDD_CONTEXT_WINDOW default (set DDD_CONTEXT_WINDOW to override)." >&2
+fi
+
+case "$DDD_CONTEXT_WINDOW" in
+    ''|*[!0-9]*)
+        die "DDD_CONTEXT_WINDOW must be a positive integer of tokens (got: $DDD_CONTEXT_WINDOW)."
+        ;;
+esac
+[ "$DDD_CONTEXT_WINDOW" -gt 0 ] \
+    || die "DDD_CONTEXT_WINDOW must be greater than 0 (got: $DDD_CONTEXT_WINDOW)."
+
 export DDD_BASE_URL DDD_AUTH_TOKEN DDD_MODEL DDD_CONTEXT_WINDOW DDD_PROTOCOL
 
 # All telemetry off. DSH_TELEMETRY_DISABLED (any non-empty value) makes
@@ -549,8 +625,9 @@ cat <<'YAML'
 # The pi-ai multi-provider twin ships dormant with zero routes; declare the
 # endpoint's route. The key name resolves per request from the exported
 # environment (x-api-key for Anthropic, Bearer for OpenAI — the endpoint
-# accepts either against its inbound auth). A hand-declared model without
-# contextWindow would fall back to pi-ai's 262144 default.
+# accepts either against its inbound auth). contextWindow is resolved above
+# from the endpoint's GET /v1/models, then DDD_CONTEXT_WINDOW, then pi-ai's
+# 262144 default for a hand-declared model.
 - id: llm-pi-ai
   config: !!js >-
     (() => ({ providers: { 'dsa': { displayName: 'DDD Gateway', apiKeyEnv: 'DDD_AUTH_TOKEN', api: process.env.DDD_PROTOCOL, baseURL: process.env.DDD_BASE_URL, models: [{ id: process.env.DDD_MODEL, contextWindow: Number(process.env.DDD_CONTEXT_WINDOW), input: ['text', 'image'] }] } } }))()
@@ -646,7 +723,7 @@ else
     echo "TUI: $PI_TUI_PKG (published package)"
 fi
 echo "Telemetry: disabled (DSH_TELEMETRY_DISABLED=1)"
-echo "Route: dsa/$DDD_MODEL via $DDD_PROTOCOL @ $DDD_BASE_URL (context $DDD_CONTEXT_WINDOW)"
+echo "Route: dsa/$DDD_MODEL via $DDD_PROTOCOL @ $DDD_BASE_URL (context $DDD_CONTEXT_WINDOW via $CONTEXT_SOURCE)"
 echo "Overlay: $OVERLAY"
 if [ "$PERMISSION_RULES_STATE" = "on" ]; then
     echo "Permission rules: on ($PERMISSION_RULES_PATCH)"

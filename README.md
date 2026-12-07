@@ -141,6 +141,20 @@ initialises missing checkouts and warns instead of moving existing pointers.
 endpoint, MCP and ccc variables plus the optional switches. Three of them are secrets:
 `DDD_AUTH_TOKEN`, `TAVILY_API_KEY`, `CCC_AUTH_TOKEN`.
 
+The session's context window is discovered at launch from the endpoint it is about to
+use: `dsh-agent` requests `<base>/v1/models` (with the same token), matches the current
+model — or accepts the only entry, because a gateway such as ai-bridge may force a
+different upstream model than `DDD_MODEL` — and reads the window from
+`max_input_tokens` (Anthropic's field), `context_window`, `context_length`,
+`top_provider.context_length` or `max_model_len`. ai-bridge serves the value declared by
+the active profile's `context_window`, so switching the bridge between a 256k and a 1M
+upstream needs no launcher or `.env` edit. A direct OpenAI endpoint exposes no window at
+all, and an older gateway may not implement the route: the explicit fallback is
+`DDD_CONTEXT_WINDOW`, and the final fallback is pi-ai's own 262144. The lookup is one
+bounded request (1 s connect, 3 s total); a missing `curl`/`jq`, a 4xx, a timeout or an
+unfamiliar body only falls back and never fails the launch (a black-holed endpoint can
+delay it by up to the 3 s cap).
+
 ## The guard
 
 `dsh-agent` prepends `bin/wrong-cmd.d/` to `PATH` immediately before `exec`;

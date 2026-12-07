@@ -226,7 +226,8 @@ DDD_BASE_URL=http://127.0.0.1:18650
 DDD_AUTH_TOKEN=                   # secret
 DDD_MODEL=
 DDD_PROTOCOL=anthropic-messages   # anthropic-messages | openai-completions | openai-responses
-DDD_CONTEXT_WINDOW=
+# DDD_CONTEXT_WINDOW=262144       # fallback only: dsh-agent asks the endpoint's
+#                                 # GET /v1/models first; unset is normal
 
 # ---- Tavily MCP (read by dsh-agent / dsh-blender) ----
 TAVILY_API_KEY=                   # secret
