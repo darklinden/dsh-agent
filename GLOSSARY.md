@@ -16,6 +16,11 @@ pointer.
 **`bin/`** — the single flat directory put on `PATH`. Holds the launchers, the guard,
 the guard shims, and the binaries `dsh-upgrade` produces. Anything here is executable.
 
+**comment-remover** — `bin/comment-remover`: strips explanatory comments from code files
+under a path. Dry run by default; `--write` rewrites, `--check` gates, and machine-read
+directives are kept. No automatic backup, and the default skip list keeps vendored trees
+out of the walk (ADR-0016).
+
 **`assets/`** — tracked support files that scripts *read* but never put on `PATH`:
 presets, patch overlays, and the AGENTS template.
 

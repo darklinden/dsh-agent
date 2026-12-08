@@ -29,6 +29,16 @@
   `$TMPDIR`, or an OS temp API. `tmp/` must be gitignored; add `/tmp/` to the workspace
   `.gitignore` if it is missing. If the workspace is unwritable, stop and ask instead of falling
   back to the system temp area.
+- A7 No comments in code: code you write or edit carries no explanatory comments — no line,
+  block, or TODO/FIXME notes. Name things so the code reads itself; put the explanation in
+  `docs/`, an ADR, the commit message, or the tool's `--help`. Machine-read directives stay
+  (shebang, `eslint-disable`, `@ts-expect-error`, `# type: ignore`, `//go:build`,
+  `SPDX-License-Identifier` / license headers, `sourceMappingURL`). To clear a tree, run
+  `comment-remover <dir>` (the suite's `bin/comment-remover`; use
+  `"$DSH_AGENT_ROOT/bin/comment-remover"` when `bin/` is not on PATH): it reports by
+  default and rewrites only with `--write`. Its default skip list keeps vendored trees
+  (`third-party`, `third_party`, `vendor`, `deps`, `external`) out of the walk. The ban
+  and its tooling are ADR-0016.
 
 ## B. Execution Protocol (self-check before every action)
 - B1 Before acting, print one line: 【Goal】 + 【Minimal file list I intend to read】.

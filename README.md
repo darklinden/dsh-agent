@@ -133,6 +133,7 @@ initialises missing checkouts and warns instead of moving existing pointers.
 | `ccc`, `commit` | small helpers |
 | `pull-all`, `push-all` | pull/push this superproject and every submodule, with pointer consistency checks |
 | `trash` | move files/directories to the real OS trash (macOS, Linux, WSL) |
+| `comment-remover` | remove code comments under a directory: dry run by default, `--write` applies, `--check` gates |
 | `wrong-cmd`, `wrong-cmd-subcmd`, `wrong-cmd.d/` | the guard (see below) |
 
 ## Configuration
@@ -298,6 +299,20 @@ entry name and use `mv -n`, so an existing entry is never overwritten. The macOS
 fallback does not create Finder's Put Back metadata. `bin/trash` accepts one or
 more paths, refuses `/` and drive/mount roots, and on success logs
 `trash <path> => <trash location>` to stderr.
+
+## Comments
+
+`bin/comment-remover` removes explanatory comments from every supported code file under a
+path (unknown extensions are skipped; `--verbose` lists them). It is dry-run by default:
+the summary names each file it would rewrite, and `--write` applies the change through an
+atomic same-directory replace. `--check` exits 1 when any removable comment exists (or a
+file fails), so a repository can gate on it. Machine-read directives — shebang,
+`eslint-disable`, `@ts-expect-error`, `# type: ignore`, `//go:build`, SPDX/license headers,
+`sourceMappingURL` — are kept and reported. The walk skips `.git`, `node_modules`, vendored
+trees (`third-party`, `third_party`, `vendor`, `deps`, `external`), build outputs and
+caches; `--verbose` lists what was skipped and why. There is no automatic backup: run the
+dry run first, and keep the tree in git before `--write`. See
+[ADR-0016](docs/adr/0016-no-code-comments.md).
 
 ## License
 

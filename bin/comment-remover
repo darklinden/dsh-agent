@@ -1,0 +1,2220 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const MAX_BYTES = 2 * 1024 * 1024;
+const WRITE_SUFFIX = '.comment-remover.';
+
+const DEFAULT_EXCLUDES = new Set([
+  '.git', '.hg', '.svn', '.pnpm-store', 'node_modules', 'bower_components',
+  'third-party', 'third_party', 'vendor', 'deps', 'external', 'site-packages',
+  'dist', 'build', 'out', 'target', 'backups',
+  'tmp', 'var', 'coverage', '.next', '.nuxt', '.svelte-kit', '.turbo',
+  '.cache', '.venv', 'venv', '__pycache__', '.mypy_cache', '.pytest_cache',
+  '.gradle', 'Pods', 'DerivedData',
+]);
+
+const SKIP_FILES = new Set([
+  'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'Cargo.lock', 'go.sum',
+  'poetry.lock', 'Gemfile.lock', 'composer.lock', 'bun.lockb',
+]);
+
+const SKIP_NAME_PATTERNS = [/\.min\.(?:js|css)$/, /\.map$/, /\.bundle\.js$/];
+
+const VERIFY_COMMANDS = {
+  js: ['node', ['--check', '-']],
+  jsm: ['node', ['--check', '--input-type=module', '-']],
+  py: ['python3', ['-c', 'import ast,sys; ast.parse(sys.stdin.read())']],
+  sh: ['bash', ['-n']],
+  zsh: ['zsh', ['-n']],
+  rb: ['ruby', ['-c']],
+  php: ['php', ['-l']],
+  pl: ['perl', ['-c']],
+  go: ['gofmt', []],
+};
+
+const DIRECTIVE_BODY = [
+  /^\/usr\/bin\/env\b/,
+  /^\/(?:bin|usr\/bin)\/(?:ba|z|da|k)?sh\b/,
+  /^\/(?:bin|usr\/bin)\/(?:python[\d.]*|ruby|perl|node|php|lua|pwsh|deno|bun)\b/,
+  /-\*-\s*.*(?:coding|mode)\s*[:=]/i,
+  /^(?:coding|encoding)\s*[:=]/i,
+  /^frozen_string_literal\s*:/,
+  /^(?:vim|vi)\s*:/,
+  /^shellcheck\b/,
+  /^type\s*:\s*ignore\b/,
+  /^(?:noqa|nosec)\b/,
+  /^(?:pylint|mypy|pyright|fmt|isort|ruff)\s*:/,
+  /^pragma\b/,
+  /^go\s*:/,
+  /^\+build\b/,
+  /^@(?:ts-(?:nocheck|check|expect-error|ignore)|vitest-environment|jest-environment|jsx|flow)\b/,
+  /^<reference\b/,
+  /^(?:eslint|prettier|biome|istanbul|c8|v8|stylelint|clang-format|rubocop|nolint|lint|(?:end)?region)\b/i,
+  /^(?:global|globals|exported)\b/,
+  /^@(?:license|__PURE__)\b/,
+  /^sourceMappingURL=/i,
+  /(?:SPDX-License-Identifier|\b(?:license|copyright|warranty|redistribution|public domain|all rights reserved|permission to use|hereby granted|provided that|without warranty|gnu (?:general|lesser|affero)|mozilla public|eclipse public|the unlicense|cc0)\b)/i,
+];
+
+const C_PROFILES = {
+  '.js': { family: 'c', template: true, regex: true, jsx: true, verify: 'js' },
+  '.mjs': { family: 'c', template: true, regex: true, jsx: true, verify: 'jsm' },
+  '.cjs': { family: 'c', template: true, regex: true, jsx: true, verify: 'js' },
+  '.jsx': { family: 'c', template: true, regex: true, jsx: true },
+  '.ts': { family: 'c', template: true, regex: true },
+  '.mts': { family: 'c', template: true, regex: true },
+  '.cts': { family: 'c', template: true, regex: true },
+  '.tsx': { family: 'c', template: true, regex: true, jsx: true },
+  '.go': { family: 'c', backtickRaw: true, verify: 'go' },
+  '.rs': { family: 'c', rustRaw: true },
+  '.c': { family: 'c', cppRaw: true, cContinuation: true },
+  '.h': { family: 'c', cppRaw: true, cContinuation: true },
+  '.cc': { family: 'c', cppRaw: true, cContinuation: true },
+  '.cpp': { family: 'c', cppRaw: true, cContinuation: true },
+  '.cxx': { family: 'c', cppRaw: true, cContinuation: true },
+  '.hpp': { family: 'c', cppRaw: true, cContinuation: true },
+  '.hh': { family: 'c', cppRaw: true, cContinuation: true },
+  '.hxx': { family: 'c', cppRaw: true, cContinuation: true },
+  '.m': { family: 'c', cContinuation: true },
+  '.mm': { family: 'c', cContinuation: true },
+  '.java': { family: 'c', triple: true },
+  '.kt': { family: 'c', triple: true, rawTriple: true },
+  '.kts': { family: 'c', triple: true, rawTriple: true },
+  '.cs': { family: 'c', verbatim: true, triple: true, rawTriple: true },
+  '.swift': { family: 'c', triple: true, rawTriple: true },
+  '.dart': { family: 'c', triple: true, rawTriple: true },
+  '.scala': { family: 'c', triple: true, rawTriple: true },
+  '.groovy': { family: 'c', triple: true, rawTriple: true },
+  '.gradle': { family: 'c', triple: true, rawTriple: true },
+  '.php': { family: 'c', phpMode: true, phpHeredoc: true, hashLine: true },
+  '.proto': { family: 'c' },
+  '.sol': { family: 'c' },
+  '.jsonc': { family: 'c' },
+  '.json5': { family: 'c' },
+};
+
+const HASH_PROFILES = {
+  '.py': { family: 'hash', triple: true, fstring: true, verify: 'py' },
+  '.pyi': { family: 'hash', triple: true, fstring: true, verify: 'py' },
+  '.sh': { family: 'hash', shell: true, heredoc: 'shell', wordStart: true, verify: 'sh' },
+  '.bash': { family: 'hash', shell: true, heredoc: 'shell', wordStart: true, verify: 'sh' },
+  '.zsh': { family: 'hash', shell: true, heredoc: 'shell', wordStart: true, verify: 'zsh' },
+  '.fish': { family: 'hash', shell: true, wordStart: true },
+  '.yaml': { family: 'hash', yamlBlock: true, yamlQuotes: true, wordStart: true },
+  '.yml': { family: 'hash', yamlBlock: true, yamlQuotes: true, wordStart: true },
+  '.toml': { family: 'hash', triple: true, wordStart: true },
+  '.ini': { family: 'hash', lineTokens: ['#', ';'], wordStart: true },
+  '.cfg': { family: 'hash', lineTokens: ['#', ';'], wordStart: true },
+  '.conf': { family: 'hash', lineTokens: ['#', ';'], wordStart: true },
+  '.mk': { family: 'hash', shell: true, heredoc: 'shell', wordStart: true },
+  '.rb': { family: 'hash', heredoc: 'ruby', backtick: true, rubyDoc: true, wordStart: true, rubyRegex: true, rubyPercent: true, verify: 'rb' },
+  '.pl': { family: 'hash', heredoc: 'perl', backtick: true, wordStart: true, perlRegex: true, verify: 'pl' },
+  '.pm': { family: 'hash', heredoc: 'perl', backtick: true, wordStart: true, perlRegex: true, verify: 'pl' },
+  '.r': { family: 'hash', wordStart: true },
+  '.jl': { family: 'hash', triple: true, wordStart: true, blocks: [['#=', '=#', true]] },
+  '.nim': { family: 'hash', triple: true, wordStart: true, blocks: [['#[', ']#', true]] },
+  '.ex': { family: 'hash', triple: true, backtick: true, wordStart: true },
+  '.exs': { family: 'hash', triple: true, backtick: true, wordStart: true },
+  '.tf': { family: 'hash', heredoc: 'shell', wordStart: true, blocks: [['/*', '*/', false]], lineTokens: ['#', '//'] },
+  '.hcl': { family: 'hash', heredoc: 'shell', wordStart: true, blocks: [['/*', '*/', false]], lineTokens: ['#', '//'] },
+  '.ps1': { family: 'powershell' },
+  '.psm1': { family: 'powershell' },
+  '.lua': { family: 'lua' },
+  '.sql': { family: 'sql' },
+  '.hs': { family: 'haskell' },
+  '.el': { family: 'lisp', lispBlock: true },
+  '.lisp': { family: 'lisp', lispBlock: true },
+  '.scm': { family: 'lisp', lispBlock: true },
+  '.clj': { family: 'lisp' },
+  '.cljs': { family: 'lisp' },
+  '.edn': { family: 'lisp' },
+  '.bat': { family: 'batch' },
+  '.cmd': { family: 'batch' },
+  '.css': { family: 'css' },
+  '.scss': { family: 'css', lineComments: true },
+  '.sass': { family: 'css', lineComments: true },
+  '.less': { family: 'css', lineComments: true },
+  '.html': { family: 'markup', regions: true },
+  '.htm': { family: 'markup', regions: true },
+  '.xml': { family: 'markup' },
+  '.svg': { family: 'markup', regions: true },
+  '.vue': { family: 'markup', regions: true },
+  '.svelte': { family: 'markup', regions: true },
+  '.astro': { family: 'markup', regions: true },
+};
+
+const FILENAME_PROFILES = new Map([
+  ['Makefile', { family: 'hash', shell: true, heredoc: 'shell', wordStart: true }],
+  ['makefile', { family: 'hash', shell: true, heredoc: 'shell', wordStart: true }],
+  ['GNUmakefile', { family: 'hash', shell: true, heredoc: 'shell', wordStart: true }],
+  ['Justfile', { family: 'hash', shell: true, heredoc: 'shell', wordStart: true }],
+  ['CMakeLists.txt', { family: 'hash', wordStart: true }],
+  ['Dockerfile', { family: 'hash', lineStartOnly: true, quotes: false, heredoc: 'shell' }],
+  ['Containerfile', { family: 'hash', lineStartOnly: true, quotes: false, heredoc: 'shell' }],
+  ['Rakefile', { family: 'hash', heredoc: 'ruby', backtick: true, rubyDoc: true, wordStart: true }],
+  ['Gemfile', { family: 'hash', heredoc: 'ruby', backtick: true, rubyDoc: true, wordStart: true }],
+  ['Podfile', { family: 'hash', heredoc: 'ruby', backtick: true, rubyDoc: true, wordStart: true }],
+  ['Vagrantfile', { family: 'hash', heredoc: 'ruby', backtick: true, rubyDoc: true, wordStart: true }],
+]);
+
+const INTERPRETER_PROFILES = new Map([
+  ['sh', HASH_PROFILES['.sh']],
+  ['bash', HASH_PROFILES['.sh']],
+  ['zsh', HASH_PROFILES['.zsh']],
+  ['dash', HASH_PROFILES['.sh']],
+  ['ksh', HASH_PROFILES['.sh']],
+  ['fish', HASH_PROFILES['.fish']],
+  ['node', C_PROFILES['.js']],
+  ['deno', C_PROFILES['.js']],
+  ['bun', C_PROFILES['.js']],
+  ['python', HASH_PROFILES['.py']],
+  ['python3', HASH_PROFILES['.py']],
+  ['ruby', HASH_PROFILES['.rb']],
+  ['perl', HASH_PROFILES['.pl']],
+  ['php', C_PROFILES['.php']],
+  ['lua', HASH_PROFILES['.lua']],
+  ['pwsh', HASH_PROFILES['.ps1']],
+]);
+
+const EXTENSIONS = new Map([...Object.entries(C_PROFILES), ...Object.entries(HASH_PROFILES)]);
+
+function isWhitespace(ch) {
+  return ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f' || ch === '\v';
+}
+
+function isBlank(text) {
+  return /^[ \t\r\uFEFF]*$/.test(text);
+}
+
+function isIdentChar(ch) {
+  return !!ch && /[A-Za-z0-9_$]/.test(ch);
+}
+
+function isWordStart(src, i) {
+  return i === 0 || /\s/.test(src[i - 1]);
+}
+
+function isCommentWordStart(src, i, profile) {
+  if (profile.shell) return i === 0 || /[\s;|&<>]/.test(src[i - 1]);
+  return isWordStart(src, i);
+}
+
+function lineEndAt(src, i) {
+  let end = src.indexOf('\n', i);
+  if (end === -1) return src.length;
+  if (end > i && src[end - 1] === '\r') end--;
+  return end;
+}
+
+function commentBody(text) {
+  let body = text.trim();
+  body = body.replace(/^\/\/\/?/, '');
+  body = body.replace(/^\/\*+!?/, '');
+  body = body.replace(/\*+\/$/, '');
+  body = body.replace(/^<!--/, '');
+  body = body.replace(/-->$/, '');
+  body = body.replace(/^#+!?/, '');
+  body = body.replace(/^;+/, '');
+  body = body.replace(/^--+/, '');
+  body = body.replace(/^%+/, '');
+  return body.trim();
+}
+
+function isDirective(text) {
+  const trimmed = text.trim();
+  if (trimmed.startsWith('#!')) return true;
+  const body = commentBody(trimmed);
+  for (const re of DIRECTIVE_BODY) {
+    if (re.test(trimmed) || re.test(body)) return true;
+  }
+  return false;
+}
+
+function recordComment(ctx, start, end, kind) {
+  const text = ctx.src.slice(start, end);
+  if (isDirective(text)) {
+    ctx.kept.push(text.trim());
+    return;
+  }
+  ctx.cuts.push({ start, end, kind: kind || 'comment' });
+}
+
+function skipBlockComment(src, i, open, close, nested) {
+  let depth = 1;
+  let j = i + open.length;
+  while (j < src.length) {
+    if (nested && src.startsWith(open, j)) {
+      depth++;
+      j += open.length;
+      continue;
+    }
+    if (src.startsWith(close, j)) {
+      depth--;
+      j += close.length;
+      if (depth === 0) return j;
+      continue;
+    }
+    j++;
+  }
+  return -1;
+}
+
+function scanSimpleQuoted(src, i, close, options) {
+  const escape = !options || options.escape !== false;
+  const multiline = !options || options.multiline !== false;
+  const double = !options || options.double !== false;
+  let j = i + 1;
+  while (j < src.length) {
+    const ch = src[j];
+    if (escape && ch === '\\') {
+      j += 2;
+      continue;
+    }
+    if (ch === close) {
+      if (double && src[j + 1] === close) {
+        j += 2;
+        continue;
+      }
+      return j + 1;
+    }
+    if (ch === '\n' && !multiline) return -1;
+    j++;
+  }
+  return -1;
+}
+
+function scanCFamily(ctx) {
+  const { src, profile: p } = ctx;
+  const n = src.length;
+
+  function scanTemplate(i) {
+    let j = i + 1;
+    while (j < n) {
+      const ch = src[j];
+      if (ch === '\\') {
+        j += 2;
+        continue;
+      }
+      if (ch === '`') return j + 1;
+      if (ch === '$' && src[j + 1] === '{') {
+        j = code(j + 2, true);
+        if (j < 0) return -1;
+        continue;
+      }
+      j++;
+    }
+    return -1;
+  }
+
+  function scanRegex(i) {
+    let j = i + 1;
+    let inClass = false;
+    while (j < n) {
+      const ch = src[j];
+      if (ch === '\\') {
+        j += 2;
+        continue;
+      }
+      if (ch === '\n') return -1;
+      if (ch === '[') inClass = true;
+      else if (ch === ']') inClass = false;
+      else if (ch === '/' && !inClass) {
+        j++;
+        break;
+      }
+      j++;
+    }
+    while (j < n && /[a-z]/i.test(src[j])) j++;
+    return j;
+  }
+
+  function scanRustRaw(i) {
+    const match = /^(?:br|cr|r)(#*)"/.exec(src.slice(i, i + 8));
+    if (!match) return -1;
+    const close = `"${match[1]}`;
+    const end = src.indexOf(close, i + match[0].length);
+    return end === -1 ? -1 : end + close.length;
+  }
+
+  function scanCppRaw(i) {
+    const match = /^R"([^()\\\s]{0,16})\(/.exec(src.slice(i, i + 20));
+    if (!match) return -1;
+    const close = `)${match[1]}"`;
+    const end = src.indexOf(close, i + match[0].length);
+    return end === -1 ? -1 : end + close.length;
+  }
+
+  function scanVerbatim(i) {
+    let j = i + 2;
+    while (j < n) {
+      if (src[j] === '"') {
+        if (src[j + 1] === '"') {
+          j += 2;
+          continue;
+        }
+        return j + 1;
+      }
+      j++;
+    }
+    return -1;
+  }
+
+  function scanTriple(i, quote) {
+    const close = quote.repeat(3);
+    let j = i + 3;
+    while (j < n) {
+      if (!p.rawTriple && src[j] === '\\') {
+        j += 2;
+        continue;
+      }
+      if (src.startsWith(close, j)) return j + 3;
+      j++;
+    }
+    return -1;
+  }
+
+  function stringEnd(i) {
+    const ch = src[i];
+    if (p.triple && (src.startsWith('"""', i) || src.startsWith("'''", i))) {
+      return scanTriple(i, ch);
+    }
+    if (ch === '`') {
+      if (p.template) return scanTemplate(i);
+      if (p.backtickRaw) {
+        const end = src.indexOf('`', i + 1);
+        return end === -1 ? -1 : end + 1;
+      }
+    }
+    if (ch === '@' && p.verbatim && src[i + 1] === '"') return scanVerbatim(i);
+    if (ch === 'r' && p.rustRaw && !isIdentChar(src[i - 1])) {
+      const end = scanRustRaw(i);
+      if (end !== -1) return end;
+    }
+    if (ch === 'R' && p.cppRaw && !isIdentChar(src[i - 1])) {
+      const end = scanCppRaw(i);
+      if (end !== -1) return end;
+    }
+    if (ch === "'" && p.rustRaw) {
+      if (src[i + 1] === '\\' || src[i + 2] === "'") {
+        return scanSimpleQuoted(src, i, "'", { escape: true, multiline: false });
+      }
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_]/.test(src[j])) j++;
+      if (j > i + 1) return j;
+    }
+    if (ch === '"' || ch === "'") {
+      return scanSimpleQuoted(src, i, ch, { escape: true, multiline: false });
+    }
+    return -1;
+  }
+
+  function phpHeredocEnd(i) {
+    const match = /^<<<[ \t]*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?[ \t]*\r?\n/.exec(src.slice(i, i + 80));
+    if (!match) return -1;
+    const delimiter = match[1];
+    let j = i + match[0].length;
+    while (j < n) {
+      const end = lineEndAt(src, j);
+      if (src.slice(j, end).trim().replace(/[;,)]+$/, '') === delimiter) {
+        return end === src.length ? n : end + 1;
+      }
+      j = end === src.length ? n : end + 1;
+    }
+    return -1;
+  }
+
+  function regexAllowed(prevSig, prevWord) {
+    if (prevWord && /^(?:return|typeof|instanceof|in|of|new|delete|void|throw|case|do|else|yield|await)$/.test(prevWord)) {
+      return true;
+    }
+    if (prevSig === '') return true;
+    return '([{,;:=!&|?+-*%^~<>'.includes(prevSig);
+  }
+
+  function jsxAllowed(prevSig, prevWord) {
+    if (prevWord && /^(?:return|yield|await|case|default|else|do|typeof|void|delete|throw|new|in|of)$/.test(prevWord)) {
+      return true;
+    }
+    if (prevSig === '') return true;
+    return '([{,;:=!&|?<>'.includes(prevSig);
+  }
+
+  function jsxTag(i) {
+    let j = i + 1;
+    let closing = false;
+    if (src[j] === '/') {
+      closing = true;
+      j++;
+    }
+    while (j < n && /[A-Za-z0-9_$.:-]/.test(src[j])) j++;
+    while (j < n) {
+      const ch = src[j];
+      if (ch === '"' || ch === "'") {
+        const end = scanSimpleQuoted(src, j, ch, { escape: true, multiline: false });
+        if (end < 0) return null;
+        j = end;
+        continue;
+      }
+      if (ch === '{') {
+        const end = code(j + 1, true);
+        if (end < 0) return null;
+        j = end;
+        continue;
+      }
+      if (ch === '/') {
+        if (src[j + 1] === '>') return { end: j + 2, closing, selfClosing: true };
+        j++;
+        continue;
+      }
+      if (ch === '>') return { end: j + 1, closing, selfClosing: false };
+      j++;
+    }
+    return null;
+  }
+
+  function jsxElement(i) {
+    const tag = jsxTag(i);
+    if (!tag || tag.closing || tag.selfClosing) return tag ? tag.end : -1;
+    let j = tag.end;
+    while (j < n) {
+      const ch = src[j];
+      if (ch === '{') {
+        const end = code(j + 1, true);
+        if (end < 0) return -1;
+        j = end;
+        continue;
+      }
+      if (ch === '<') {
+        const inner = jsxTag(j);
+        if (!inner) return -1;
+        if (inner.closing) return inner.end;
+        if (inner.selfClosing) {
+          j = inner.end;
+          continue;
+        }
+        const end = jsxElement(j);
+        if (end < 0) return -1;
+        j = end;
+        continue;
+      }
+      j++;
+    }
+    return -1;
+  }
+
+  let inPhp = !p.phpMode;
+
+  function cLineCommentEnd(i) {
+    let end = lineEndAt(src, i);
+    if (!p.cContinuation) return end;
+    while (end > i && end < n && src[end - 1] === '\\') {
+      const next = src.indexOf('\n', end + (src[end] === '\r' ? 2 : 1));
+      if (next === -1) return n;
+      end = next;
+      if (end > i && src[end - 1] === '\r') end--;
+    }
+    return end;
+  }
+
+  function phpLineEnd(i) {
+    let end = cLineCommentEnd(i);
+    if (!p.phpMode) return end;
+    const close = src.indexOf('?>', i);
+    if (close !== -1 && close < end) end = close;
+    return end;
+  }
+
+  function code(i, stopAtBrace) {
+    let depth = 0;
+    let prevSig = '';
+    let prevWord = '';
+    while (i < n) {
+      const ch = src[i];
+      if (p.phpMode && !inPhp) {
+        const open = src.indexOf('<?', i);
+        const htmlComment = src.indexOf('<!--', i);
+        if (open !== -1 && (htmlComment === -1 || open < htmlComment)) {
+          if (src.startsWith('<?php', open)) i = open + 5;
+          else if (src.startsWith('<?=', open)) i = open + 3;
+          else i = open + 2;
+          inPhp = true;
+        } else if (htmlComment !== -1) {
+          const end = src.indexOf('-->', htmlComment + 4);
+          if (end === -1) {
+            ctx.error = 'unbalanced HTML comment';
+            return -1;
+          }
+          recordComment(ctx, htmlComment, end + 3, 'block');
+          i = end + 3;
+        } else {
+          return n;
+        }
+        continue;
+      }
+      if (p.phpMode && inPhp && ch === '?' && src[i + 1] === '>') {
+        inPhp = false;
+        i += 2;
+        continue;
+      }
+      if (isWhitespace(ch)) {
+        i++;
+        continue;
+      }
+      if (ch === '{') {
+        depth++;
+        i++;
+        prevSig = '{';
+        prevWord = '';
+        continue;
+      }
+      if (ch === '}') {
+        if (depth === 0 && stopAtBrace) return i + 1;
+        if (depth > 0) depth--;
+        i++;
+        prevSig = '}';
+        prevWord = '';
+        continue;
+      }
+      if (ch === '/' && src[i + 1] === '/') {
+        const end = phpLineEnd(i);
+        recordComment(ctx, i, end, 'line');
+        i = end;
+        continue;
+      }
+      if (ch === '/' && src[i + 1] === '*') {
+        const end = src.indexOf('*/', i + 2);
+        if (end === -1) {
+          ctx.error = 'unbalanced block comment';
+          return -1;
+        }
+        recordComment(ctx, i, end + 2, 'block');
+        i = end + 2;
+        continue;
+      }
+      if (p.hashLine && ch === '#' && src[i + 1] !== '[' && isWordStart(src, i)) {
+        const end = phpLineEnd(i);
+        recordComment(ctx, i, end, 'line');
+        i = end;
+        continue;
+      }
+      if (p.phpHeredoc && src.startsWith('<<<', i)) {
+        const end = phpHeredocEnd(i);
+        if (end === -1) {
+          ctx.error = 'unterminated heredoc';
+          return -1;
+        }
+        i = end;
+        continue;
+      }
+      if (ch === '<' && p.jsx && jsxAllowed(prevSig, prevWord)) {
+        const checkpoint = ctx.cuts.length;
+        const end = jsxElement(i);
+        if (end === -1) {
+          ctx.cuts.length = checkpoint;
+          i++;
+          prevSig = '<';
+          prevWord = '';
+          continue;
+        }
+        i = end;
+        ctx.jsx = true;
+        prevSig = 'x';
+        prevWord = '';
+        continue;
+      }
+      if (ch === '/' && p.regex && regexAllowed(prevSig, prevWord)) {
+        const end = scanRegex(i);
+        if (end === -1) {
+          ctx.error = 'unterminated regex literal';
+          return -1;
+        }
+        i = end;
+        prevSig = 'x';
+        prevWord = '';
+        continue;
+      }
+      if ((ch === '+' || ch === '-') && src[i - 1] === ch) {
+        i++;
+        prevSig = 'x';
+        prevWord = '';
+        continue;
+      }
+      if (ch === "'" && /[0-9]/.test(src[i - 1] || '') && /[0-9]/.test(src[i + 1] || '')) {
+        i++;
+        prevSig = 'x';
+        prevWord = '';
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '`' || ch === '@' || ch === 'r' || ch === 'R') {
+        const end = stringEnd(i);
+        if (end !== -1) {
+          i = end;
+          prevSig = 'x';
+          prevWord = '';
+          continue;
+        }
+        if (ch === '"' || ch === "'" || ch === '`') {
+          ctx.error = 'unterminated string';
+          return -1;
+        }
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        let j = i + 1;
+        while (j < n && /[A-Za-z0-9_$]/.test(src[j])) j++;
+        prevWord = src.slice(i, j);
+        prevSig = 'x';
+        i = j;
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        let j = i + 1;
+        while (j < n && /[0-9A-Za-z_.]/.test(src[j])) j++;
+        prevSig = 'x';
+        prevWord = '';
+        i = j;
+        continue;
+      }
+      prevSig = ch;
+      prevWord = '';
+      i++;
+    }
+    return stopAtBrace ? -1 : n;
+  }
+
+  const end = code(0, false);
+  if (end < 0 && !ctx.error) ctx.error = 'unbalanced braces';
+}
+
+function scanHashFamily(ctx) {
+  const { src, profile: p } = ctx;
+  const n = src.length;
+  const lineTokens = p.lineTokens || ['#'];
+  const blocks = p.blocks || [];
+
+  function tripleQuoteAt(i) {
+    return p.triple && (src.startsWith('"""', i) || src.startsWith("'''", i));
+  }
+
+  function scanTriple(i, quote) {
+    const close = quote.repeat(3);
+    let j = i + 3;
+    while (j < n) {
+      if (src[j] === '\\') {
+        j += 2;
+        continue;
+      }
+      if (src.startsWith(close, j)) return j + 3;
+      j++;
+    }
+    return -1;
+  }
+
+  function scanFString(i, quote, triple) {
+    const close = triple ? quote.repeat(3) : quote;
+    let j = i + close.length;
+    while (j < n) {
+      const ch = src[j];
+      if (ch === '\\') {
+        j += 2;
+        continue;
+      }
+      if (ch === '\n' && !triple) return -1;
+      if (src.startsWith(close, j)) return j + close.length;
+      if (ch === '{') {
+        if (src[j + 1] === '{') {
+          j += 2;
+          continue;
+        }
+        j = scanPyExpr(j + 1);
+        if (j < 0) return -1;
+        continue;
+      }
+      if (ch === '}' && src[j + 1] === '}') {
+        j += 2;
+        continue;
+      }
+      j++;
+    }
+    return -1;
+  }
+
+  function scanPyExpr(i) {
+    let depth = 0;
+    let j = i;
+    while (j < n) {
+      const ch = src[j];
+      if (ch === '"' || ch === "'") {
+        const end = tripleQuoteAt(j) ? scanTriple(j, ch) : scanSimpleQuoted(src, j, ch, { escape: true, multiline: false });
+        if (end < 0) return -1;
+        j = end;
+        continue;
+      }
+      if (ch === '(' || ch === '[' || ch === '{') {
+        depth++;
+        j++;
+        continue;
+      }
+      if (ch === ')' || ch === ']' || ch === '}') {
+        if (depth === 0) return ch === '}' ? j + 1 : -1;
+        depth--;
+        j++;
+        continue;
+      }
+      j++;
+    }
+    return -1;
+  }
+
+  function fPrefixAt(i) {
+    let j = i;
+    while (j > 0 && /[A-Za-z]/.test(src[j - 1])) j--;
+    const prefix = src.slice(j, i).toLowerCase();
+    return /^[frbu]{0,2}$/.test(prefix) && prefix.includes('f') ? prefix : '';
+  }
+
+  function prevNonSpace(i) {
+    let j = i - 1;
+    while (j >= 0 && /\s/.test(src[j])) j--;
+    return j >= 0 ? src[j] : '';
+  }
+
+  function perlRegexEnd(start) {
+    const open = src[start];
+    if (!open || /[A-Za-z0-9_\s]/.test(open)) return -1;
+    const close = { '(': ')', '[': ']', '{': '}', '<': '>' }[open] || open;
+    let j = start + 1;
+    let depth = 0;
+    while (j < n) {
+      if (src[j] === '\\') {
+        j += 2;
+        continue;
+      }
+      if (open !== close && src[j] === open) {
+        depth++;
+        j++;
+        continue;
+      }
+      if (src[j] === close) {
+        if (depth === 0) return j + 1;
+        depth--;
+      }
+      j++;
+    }
+    return -1;
+  }
+
+  function regexAllowedAt(i) {
+    const prev = prevNonSpace(i);
+    if (prev === '') return true;
+    if ('([{,;:=!&|?+-*%^~<>'.includes(prev)) return true;
+    const word = /[A-Za-z_][A-Za-z0-9_]*$/.exec(src.slice(Math.max(0, i - 16), i));
+    return !!word && /^(?:return|when|then|else|elsif|unless|if|and|or|not|puts|print|yield|case|in)$/.test(word[0]);
+  }
+
+  function scanQuoted(i) {
+    const ch = src[i];
+    if (tripleQuoteAt(i)) {
+      if (p.fstring && fPrefixAt(i)) {
+        return scanFString(i, ch, true);
+      }
+      return scanTriple(i, ch);
+    }
+    if (p.shell && (ch === "'" || ch === '`')) {
+      let j = i + 1;
+      while (j < n) {
+        if (ch === '`' && src[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (src[j] === ch) return j + 1;
+        j++;
+      }
+      return -1;
+    }
+    if (p.shell && ch === '"') {
+      return scanSimpleQuoted(src, i, ch, { escape: true, multiline: true });
+    }
+    if (ch === '`') {
+      return scanSimpleQuoted(src, i, ch, { escape: true, multiline: true });
+    }
+    if (p.yamlQuotes) {
+      return scanSimpleQuoted(src, i, ch, { escape: ch === '"', multiline: true, double: ch === "'" });
+    }
+    if (p.fstring && ch !== '`' && fPrefixAt(i)) {
+      return scanFString(i, ch, false);
+    }
+    return scanSimpleQuoted(src, i, ch, { escape: true, multiline: p.triple });
+  }
+
+  function heredocDelimiter(i) {
+    const slice = src.slice(i, i + 80);
+    const quoted = /^<<[-~]?[ \t]*\\?(['"])([^'"\n]*)\1/.exec(slice);
+    if (quoted) return quoted[2];
+    if (p.heredoc === 'shell') {
+      const spaced = /^<<[-~]?[ \t]*\\?([A-Za-z_][A-Za-z0-9_]*)/.exec(slice);
+      return spaced ? spaced[1] : '';
+    }
+    if (p.heredoc === 'perl') {
+      const upper = /^<<[-~]?[ \t]+([A-Z_][A-Z0-9_]*)/.exec(slice);
+      if (upper) return upper[1];
+    }
+    const bare = /^<<[-~]?([A-Za-z_][A-Za-z0-9_]*)/.exec(slice);
+    return bare ? bare[1] : '';
+  }
+
+  function heredocEnd(i) {
+    if (src[i + 1] !== '<' || src[i + 2] === '<') return -1;
+    const firstNewline = src.indexOf('\n', i);
+    if (firstNewline === -1) return -1;
+    let pos = i;
+    let bodyStart = firstNewline + 1;
+    let end = bodyStart;
+    let found = false;
+    while (true) {
+      const delimiter = heredocDelimiter(pos);
+      if (!delimiter) break;
+      found = true;
+      let j = bodyStart;
+      let terminatorEnd = -1;
+      while (j < n) {
+        const lineEnd = lineEndAt(src, j);
+        const line = src.slice(j, lineEnd);
+        if (line.trim() === delimiter || (p.heredoc === 'shell' && line.replace(/^\t+/, '') === delimiter)) {
+          terminatorEnd = lineEnd === n ? n : lineEnd + 1;
+          break;
+        }
+        j = lineEnd === n ? n : lineEnd + 1;
+      }
+      if (terminatorEnd === -1) return -1;
+      end = terminatorEnd;
+      const next = src.indexOf('<<', pos + 2);
+      if (next === -1 || next >= firstNewline) break;
+      pos = next;
+      bodyStart = end;
+    }
+    return found ? end : -1;
+  }
+
+  function yamlBlockEnd(i) {
+    const lineStart = src.lastIndexOf('\n', i - 1) + 1;
+    const indent = /^[ \t]*/.exec(src.slice(lineStart, i))[0].length;
+    let j = i + 1;
+    while (j < n && /[0-9+-]/.test(src[j])) j++;
+    while (j < n && (src[j] === ' ' || src[j] === '\t')) j++;
+    if (j < n && src[j] !== '\n' && src[j] !== '#') return -1;
+    if (j < n && src[j] === '#') {
+      const end = lineEndAt(src, j);
+      recordComment(ctx, j, end, 'line');
+      j = end;
+    }
+    let k = j < n ? j + 1 : n;
+    while (k < n) {
+      const end = lineEndAt(src, k);
+      const line = src.slice(k, end);
+      if (line.trim() !== '') {
+        const lineIndent = /^[ \t]*/.exec(line)[0].length;
+        if (lineIndent <= indent) break;
+      }
+      k = end === n ? n : end + 1;
+    }
+    return k;
+  }
+
+  let i = 0;
+  while (i < n) {
+    const ch = src[i];
+    if (ch === '\n') {
+      i++;
+      continue;
+    }
+    let handled = false;
+    for (const [open, close, nested] of blocks) {
+      if (src.startsWith(open, i)) {
+        const end = skipBlockComment(src, i, open, close, nested);
+        if (end === -1) {
+          ctx.error = 'unbalanced block comment';
+          return;
+        }
+        recordComment(ctx, i, end, 'block');
+        i = end;
+        handled = true;
+        break;
+      }
+    }
+    if (handled) continue;
+    if (p.rubyDoc && src.startsWith('=begin', i) && /^[ \t]*$/.test(src.slice(src.lastIndexOf('\n', i - 1) + 1, i))) {
+      let j = src.indexOf('\n', i);
+      j = j === -1 ? n : j + 1;
+      let end = n;
+      while (j < n) {
+        const lineEnd = lineEndAt(src, j);
+        if (/^=end\b/.test(src.slice(j, lineEnd))) {
+          end = lineEnd === n ? n : lineEnd + 1;
+          break;
+        }
+        j = lineEnd === n ? n : lineEnd + 1;
+      }
+      recordComment(ctx, i, end, 'block');
+      i = end;
+      continue;
+    }
+    let commentToken = null;
+    for (const token of lineTokens) {
+      if (!src.startsWith(token, i)) continue;
+      if (p.lineStartOnly && !/^[ \t\r]*$/.test(src.slice(src.lastIndexOf('\n', i - 1) + 1, i))) continue;
+      if (p.wordStart && !isCommentWordStart(src, i, p)) continue;
+      commentToken = token;
+      break;
+    }
+    if (commentToken) {
+      if (p.yamlBlock && (commentToken === '#')) {
+        const blockEnd = yamlBlockEnd(i);
+        if (blockEnd >= 0) {
+          i = blockEnd;
+          continue;
+        }
+      }
+      const end = lineEndAt(src, i);
+      recordComment(ctx, i, end, 'line');
+      i = end;
+      continue;
+    }
+    if (p.perlRegex) {
+      const pref = /^(?:tr|qr|m|q|s|y)/.exec(src.slice(i, i + 4));
+      if (pref && !isIdentChar(prevNonSpace(i))) {
+        const start = i + pref[0].length;
+        const end = perlRegexEnd(start);
+        if (end !== -1) {
+          let next = end;
+          if (/^(?:s|tr|y)$/.test(pref[0])) {
+            const second = perlRegexEnd(next);
+            if (second !== -1) next = second;
+          }
+          i = next;
+          while (i < n && /[a-z]/i.test(src[i])) i++;
+          continue;
+        }
+      }
+      if (ch === '/' && regexAllowedAt(i)) {
+        const end = perlRegexEnd(i);
+        if (end !== -1) {
+          i = end;
+          while (i < n && /[a-z]/i.test(src[i])) i++;
+          continue;
+        }
+      }
+    }
+    if (p.rubyPercent && ch === '%') {
+      const percent = /^%([qQwWiIrsx])?([^\sA-Za-z0-9])/.exec(src.slice(i, i + 6));
+      if (percent && !isIdentChar(prevNonSpace(i))) {
+        const open = percent[2];
+        const close = { '(': ')', '[': ']', '{': '}', '<': '>' }[open] || open;
+        let j = i + percent[0].length;
+        let depth = 0;
+        let closed = false;
+        while (j < n) {
+          if (src[j] === '\\') {
+            j += 2;
+            continue;
+          }
+          if (open !== close && src[j] === open) {
+            depth++;
+            j++;
+            continue;
+          }
+          if (src[j] === close) {
+            if (depth === 0) {
+              j++;
+              closed = true;
+              break;
+            }
+            depth--;
+          }
+          j++;
+        }
+        if (closed) {
+          i = j;
+          continue;
+        }
+      }
+    }
+    if (p.rubyRegex && ch === '/' && regexAllowedAt(i)) {
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      while (j < n) {
+        const c = src[j];
+        if (c === '\\') {
+          j += 2;
+          continue;
+        }
+        if (c === '[') inClass = true;
+        else if (c === ']') inClass = false;
+        else if (c === '/' && !inClass) {
+          j++;
+          closed = true;
+          break;
+        }
+        j++;
+      }
+      if (closed) {
+        while (j < n && /[a-z]/i.test(src[j])) j++;
+        i = j;
+        continue;
+      }
+    }
+    if (p.heredoc && ch === '<' && src[i + 1] === '<') {
+      const end = heredocEnd(i);
+      if (end !== -1) {
+        i = end;
+        continue;
+      }
+    }
+    if (p.yamlBlock && (ch === '|' || ch === '>')) {
+      const blockEnd = yamlBlockEnd(i);
+      if (blockEnd >= 0) {
+        i = blockEnd;
+        continue;
+      }
+    }
+    if (p.shell && ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (p.shell && ch === '$' && src[i + 1] === "'") {
+      let j = i + 2;
+      let closed = false;
+      while (j < n) {
+        if (src[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (src[j] === "'") {
+          j++;
+          closed = true;
+          break;
+        }
+        j++;
+      }
+      if (!closed) {
+        ctx.error = 'unterminated string';
+        return;
+      }
+      i = j;
+      continue;
+    }
+    if (p.quotes !== false && (ch === '"' || ch === "'" || (p.backtick && ch === '`'))) {
+      const end = scanQuoted(i);
+      if (end === -1) {
+        ctx.error = 'unterminated string';
+        return;
+      }
+      i = end;
+      continue;
+    }
+    i++;
+  }
+}
+
+function scanCss(ctx) {
+  const { src, profile: p } = ctx;
+  const n = src.length;
+  let i = 0;
+  while (i < n) {
+    const ch = src[i];
+    if ((ch === 'u' || ch === 'U') && !isIdentChar(src[i - 1]) && /^url\(/i.test(src.slice(i, i + 4))) {
+      let j = i + 4;
+      let closed = false;
+      while (j < n) {
+        const c = src[j];
+        if (c === '"' || c === "'") {
+          const end = scanSimpleQuoted(src, j, c, { escape: true, multiline: false });
+          if (end === -1) {
+            ctx.error = 'unterminated string';
+            return;
+          }
+          j = end;
+          continue;
+        }
+        if (c === '\\') {
+          j += 2;
+          continue;
+        }
+        if (c === ')') {
+          closed = true;
+          j++;
+          break;
+        }
+        j++;
+      }
+      if (!closed) {
+        ctx.error = 'unbalanced url()';
+        return;
+      }
+      i = j;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2);
+      if (end === -1) {
+        ctx.error = 'unbalanced block comment';
+        return;
+      }
+      recordComment(ctx, i, end + 2, 'block');
+      i = end + 2;
+      continue;
+    }
+    if (p.lineComments && ch === '/' && src[i + 1] === '/') {
+      const end = lineEndAt(src, i);
+      recordComment(ctx, i, end, 'line');
+      i = end;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const end = scanSimpleQuoted(src, i, ch, { escape: true, multiline: false });
+      if (end === -1) {
+        ctx.error = 'unterminated string';
+        return;
+      }
+      i = end;
+      continue;
+    }
+    i++;
+  }
+}
+
+function scanMarkup(ctx) {
+  const { src, profile: p } = ctx;
+  const n = src.length;
+  const lower = src.toLowerCase();
+
+  function readTag(i) {
+    let j = i + 1;
+    const closing = src[j] === '/';
+    if (closing) j++;
+    while (j < n && /[A-Za-z0-9:_-]/.test(src[j])) j++;
+    const name = src.slice(i + (closing ? 2 : 1), j).toLowerCase();
+    while (j < n) {
+      const ch = src[j];
+      if (ch === '"' || ch === "'") {
+        const end = scanSimpleQuoted(src, j, ch, { escape: false, multiline: true, double: false });
+        if (end === -1) return null;
+        j = end;
+        continue;
+      }
+      if (ch === '>') {
+        return { end: j + 1, name, closing, selfClosing: src[j - 1] === '/' };
+      }
+      j++;
+    }
+    return null;
+  }
+
+  function closeOf(name, from) {
+    const close = lower.indexOf(`</${name}`, from);
+    return close === -1 ? -1 : close;
+  }
+
+  let i = 0;
+  while (i < n) {
+    if (src.startsWith('<!--', i)) {
+      const end = src.indexOf('-->', i + 4);
+      if (end === -1) {
+        ctx.error = 'unbalanced HTML comment';
+        return;
+      }
+      recordComment(ctx, i, end + 3, 'block');
+      i = end + 3;
+      continue;
+    }
+    if (src.startsWith('<![CDATA[', i)) {
+      const end = src.indexOf(']]>', i + 9);
+      i = end === -1 ? n : end + 3;
+      continue;
+    }
+    if (src[i] === '<' && /[A-Za-z/]/.test(src[i + 1] || '')) {
+      const tag = readTag(i);
+      if (!tag) {
+        ctx.error = 'unbalanced tag';
+        return;
+      }
+      if (!tag.closing && !tag.selfClosing && /^(?:textarea|pre|title)$/.test(tag.name)) {
+        const close = closeOf(tag.name, tag.end);
+        i = close === -1 ? n : close;
+        continue;
+      }
+      if (!tag.closing && !tag.selfClosing && (tag.name === 'script' || tag.name === 'style')) {
+        const close = closeOf(tag.name, tag.end);
+        if (close === -1) break;
+        if (!p.regions) {
+          i = close;
+          continue;
+        }
+        const tagText = src.slice(i, tag.end);
+        const lang = (/lang\s*=\s*["']([^"']+)["']/.exec(tagText) || [])[1] || '';
+        let subProfile;
+        if (tag.name === 'script') {
+          if (/tsx/.test(lang)) subProfile = C_PROFILES['.tsx'];
+          else if (/ts/.test(lang)) subProfile = C_PROFILES['.ts'];
+          else subProfile = C_PROFILES['.js'];
+        } else if (/scss|sass|less/.test(lang)) {
+          subProfile = HASH_PROFILES['.scss'];
+        } else {
+          subProfile = HASH_PROFILES['.css'];
+        }
+        const inner = src.slice(tag.end, close);
+        const subCtx = { src: inner, profile: subProfile, cuts: [], kept: [], jsx: false };
+        runScanner(subCtx);
+        if (subCtx.error) {
+          ctx.error = `${tag.name}: ${subCtx.error}`;
+          return;
+        }
+        for (const cut of subCtx.cuts) {
+          ctx.cuts.push({ start: tag.end + cut.start, end: tag.end + cut.end, kind: cut.kind });
+        }
+        ctx.kept.push(...subCtx.kept);
+        i = close;
+        continue;
+      }
+      i = tag.end;
+      continue;
+    }
+    i++;
+  }
+}
+
+function scanLua(ctx) {
+  const { src } = ctx;
+  const n = src.length;
+  let i = 0;
+  while (i < n) {
+    if (src.startsWith('--', i)) {
+      const long = /^--\[(=*)\[/.exec(src.slice(i, i + 12));
+      if (long) {
+        const close = `]${long[1]}]`;
+        const end = src.indexOf(close, i + long[0].length);
+        if (end === -1) {
+          ctx.error = 'unbalanced long comment';
+          return;
+        }
+        recordComment(ctx, i, end + close.length, 'block');
+        i = end + close.length;
+        continue;
+      }
+      const end = lineEndAt(src, i);
+      recordComment(ctx, i, end, 'line');
+      i = end;
+      continue;
+    }
+    if (src[i] === '[') {
+      const long = /^\[(=*)\[/.exec(src.slice(i, i + 10));
+      if (long) {
+        const close = `]${long[1]}]`;
+        const end = src.indexOf(close, i + long[0].length);
+        if (end === -1) {
+          ctx.error = 'unbalanced long string';
+          return;
+        }
+        i = end + close.length;
+        continue;
+      }
+    }
+    if (src[i] === '"' || src[i] === "'") {
+      const end = scanSimpleQuoted(src, i, src[i], { escape: true, multiline: false });
+      if (end === -1) {
+        ctx.error = 'unterminated string';
+        return;
+      }
+      i = end;
+      continue;
+    }
+    i++;
+  }
+}
+
+function scanSql(ctx) {
+  const { src, profile: p } = ctx;
+  const n = src.length;
+  let i = 0;
+  while (i < n) {
+    const ch = src[i];
+    if (src.startsWith('--', i)) {
+      const lineStart = src.lastIndexOf('\n', i - 1) + 1;
+      const atLineStart = /^[ \t]*$/.test(src.slice(lineStart, i));
+      const followed = src[i + 2];
+      if (atLineStart || followed === undefined || /\s/.test(followed)) {
+        const end = lineEndAt(src, i);
+        recordComment(ctx, i, end, 'line');
+        i = end;
+        continue;
+      }
+    }
+    if (src.startsWith('/*', i)) {
+      const end = skipBlockComment(src, i, '/*', '*/', true);
+      if (end === -1) {
+        ctx.error = 'unbalanced block comment';
+        return;
+      }
+      recordComment(ctx, i, end, 'block');
+      i = end;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const end = scanSimpleQuoted(src, i, ch, { escape: true, multiline: true, double: true });
+      if (end === -1) {
+        ctx.error = 'unterminated string';
+        return;
+      }
+      i = end;
+      continue;
+    }
+    if (ch === '$') {
+      const dollar = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(src.slice(i, i + 64));
+      if (dollar) {
+        const close = dollar[0];
+        const end = src.indexOf(close, i + close.length);
+        if (end === -1) {
+          ctx.error = 'unbalanced dollar quote';
+          return;
+        }
+        i = end + close.length;
+        continue;
+      }
+    }
+    i++;
+  }
+}
+
+function scanPowerShell(ctx) {
+  const { src } = ctx;
+  const n = src.length;
+  let i = 0;
+  while (i < n) {
+    const ch = src[i];
+    if (src.startsWith('<#', i)) {
+      const end = src.indexOf('#>', i + 2);
+      if (end === -1) {
+        ctx.error = 'unbalanced block comment';
+        return;
+      }
+      recordComment(ctx, i, end + 2, 'block');
+      i = end + 2;
+      continue;
+    }
+    if (ch === '#' && isWordStart(src, i)) {
+      const end = lineEndAt(src, i);
+      recordComment(ctx, i, end, 'line');
+      i = end;
+      continue;
+    }
+    if ((ch === '@' && (src[i + 1] === '"' || src[i + 1] === "'")) && /^[ \t]*$/.test(src.slice(src.lastIndexOf('\n', i - 1) + 1, i))) {
+      const quote = src[i + 1];
+      const close = `${quote}@`;
+      const end = src.indexOf(close, i + 2);
+      if (end === -1) {
+        ctx.error = 'unbalanced here-string';
+        return;
+      }
+      i = end + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const end = scanSimpleQuoted(src, i, ch, { escape: ch === '"', multiline: false, double: true });
+      if (end === -1) {
+        ctx.error = 'unterminated string';
+        return;
+      }
+      i = end;
+      continue;
+    }
+    i++;
+  }
+}
+
+function scanBatch(ctx) {
+  const { src } = ctx;
+  const n = src.length;
+  let i = 0;
+  let atLineStart = true;
+  while (i < n) {
+    const ch = src[i];
+    if (ch === '\n') {
+      atLineStart = true;
+      i++;
+      continue;
+    }
+    if (atLineStart && /[ \t]/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (atLineStart && (/^rem\b/i.test(src.slice(i, i + 4)) || src.startsWith('::', i))) {
+      const end = lineEndAt(src, i);
+      recordComment(ctx, i, end, 'line');
+      i = end;
+      atLineStart = false;
+      continue;
+    }
+    atLineStart = false;
+    i++;
+  }
+}
+
+function scanHaskell(ctx) {
+  const { src } = ctx;
+  const n = src.length;
+  let i = 0;
+  while (i < n) {
+    if (src.startsWith('--', i) && !/[!#$%&*+./<=>?@\\^|~-]/.test(src[i + 2] || '')) {
+      const end = lineEndAt(src, i);
+      recordComment(ctx, i, end, 'line');
+      i = end;
+      continue;
+    }
+    if (src.startsWith('{-', i)) {
+      const end = skipBlockComment(src, i, '{-', '-}', true);
+      if (end === -1) {
+        ctx.error = 'unbalanced block comment';
+        return;
+      }
+      recordComment(ctx, i, end, 'block');
+      i = end;
+      continue;
+    }
+    if (src[i] === '"') {
+      const end = scanSimpleQuoted(src, i, '"', { escape: true, multiline: true });
+      if (end === -1) {
+        ctx.error = 'unterminated string';
+        return;
+      }
+      i = end;
+      continue;
+    }
+    i++;
+  }
+}
+
+function scanLisp(ctx) {
+  const { src } = ctx;
+  const n = src.length;
+  let i = 0;
+  while (i < n) {
+    if (src[i] === ';' && src[i - 1] !== '?' && src[i - 1] !== '\\') {
+      const end = lineEndAt(src, i);
+      recordComment(ctx, i, end, 'line');
+      i = end;
+      continue;
+    }
+    if (ctx.profile.lispBlock && src.startsWith('#|', i)) {
+      const end = skipBlockComment(src, i, '#|', '|#', true);
+      if (end === -1) {
+        ctx.error = 'unbalanced block comment';
+        return;
+      }
+      recordComment(ctx, i, end, 'block');
+      i = end;
+      continue;
+    }
+    if (src[i] === '"') {
+      const end = scanSimpleQuoted(src, i, '"', { escape: true, multiline: true });
+      if (end === -1) {
+        ctx.error = 'unterminated string';
+        return;
+      }
+      i = end;
+      continue;
+    }
+    i++;
+  }
+}
+
+function runScanner(ctx) {
+  switch (ctx.profile.family) {
+    case 'c':
+      scanCFamily(ctx);
+      return;
+    case 'hash':
+      scanHashFamily(ctx);
+      return;
+    case 'css':
+      scanCss(ctx);
+      return;
+    case 'markup':
+      scanMarkup(ctx);
+      return;
+    case 'lua':
+      scanLua(ctx);
+      return;
+    case 'sql':
+      scanSql(ctx);
+      return;
+    case 'powershell':
+      scanPowerShell(ctx);
+      return;
+    case 'batch':
+      scanBatch(ctx);
+      return;
+    case 'haskell':
+      scanHaskell(ctx);
+      return;
+    case 'lisp':
+      scanLisp(ctx);
+      return;
+    default:
+      ctx.error = `unsupported lexer: ${ctx.profile.family}`;
+  }
+}
+
+function applyCuts(src, cuts) {
+  if (cuts.length === 0) return src;
+  const ordered = cuts.slice().sort((a, b) => a.start - b.start || a.end - b.end);
+  let out = '';
+  let pos = 0;
+  for (const cut of ordered) {
+    const start = Math.max(cut.start, pos);
+    if (start >= cut.end) continue;
+    const lineStart = src.lastIndexOf('\n', start - 1) + 1;
+    const newlineAt = src.indexOf('\n', cut.end);
+    const lineEnd = newlineAt === -1 ? src.length : newlineAt;
+    const prefix = src.slice(lineStart, start);
+    const suffix = src.slice(cut.end, lineEnd);
+    const prefixBlank = isBlank(prefix);
+    const suffixBlank = isBlank(suffix);
+    let from;
+    let to;
+    if (prefixBlank && suffixBlank) {
+      if (lineStart < pos) {
+        from = start;
+        to = cut.end;
+      } else {
+        from = lineStart === 0 && src[0] === '\uFEFF' ? 1 : lineStart;
+        to = newlineAt === -1 ? src.length : newlineAt + 1;
+      }
+    } else if (prefixBlank) {
+      from = start;
+      to = cut.end;
+      while (to < src.length && (src[to] === ' ' || src[to] === '\t')) to++;
+    } else if (suffixBlank) {
+      from = start;
+      to = cut.end;
+      while (from > lineStart && (src[from - 1] === ' ' || src[from - 1] === '\t')) from--;
+      while (to < src.length && (src[to] === ' ' || src[to] === '\t')) to++;
+    } else {
+      from = start;
+      to = cut.end;
+      const before = src[from - 1];
+      const after = src[to];
+      if ((before === ' ' || before === '\t') && (after === ' ' || after === '\t')) to++;
+    }
+    out += src.slice(pos, from);
+    pos = Math.max(to, from);
+  }
+  out += src.slice(pos);
+  return out;
+}
+
+function scanText(text, profile) {
+  const ctx = { src: text, profile, cuts: [], kept: [], error: null, jsx: false };
+  runScanner(ctx);
+  return ctx;
+}
+
+function stripComments(text, profile) {
+  const ctx = scanText(text, profile);
+  if (ctx.error) return { error: ctx.error, cuts: ctx.cuts, kept: ctx.kept, output: text, jsx: ctx.jsx };
+  const output = applyCuts(text, ctx.cuts);
+  return { error: null, cuts: ctx.cuts, kept: ctx.kept, output, jsx: ctx.jsx };
+}
+
+function detectProfile(filePath, text) {
+  const base = path.basename(filePath);
+  if (FILENAME_PROFILES.has(base)) return FILENAME_PROFILES.get(base);
+  const ext = path.extname(base).toLowerCase();
+  if (EXTENSIONS.has(ext)) return EXTENSIONS.get(ext);
+  if (text.startsWith('#!')) {
+    const firstLine = text.slice(0, text.indexOf('\n') === -1 ? text.length : text.indexOf('\n'));
+    const parts = firstLine.replace(/^#![ \t]*/, '').split(/[ \t]+/);
+    let interpreter = parts[0] || '';
+    if (path.basename(interpreter) === 'env') interpreter = parts[1] || '';
+    const name = path.basename(interpreter).replace(/[\d.]+$/, '');
+    if (INTERPRETER_PROFILES.has(name)) return INTERPRETER_PROFILES.get(name);
+  }
+  return null;
+}
+
+function runSyntaxCheck(key, text) {
+  const command = VERIFY_COMMANDS[key];
+  if (!command) return { ok: true, skipped: true };
+  const [cmd, args] = command;
+  const result = spawnSync(cmd, args, { input: text, encoding: 'utf8', timeout: 20000 });
+  if (result.error && result.error.code === 'ENOENT') return { ok: true, skipped: true };
+  if (result.error) return { ok: true, skipped: true, reason: result.error.message };
+  if (result.status === 0) return { ok: true };
+  return { ok: false, reason: (result.stderr || result.stdout || '').trim().split('\n').slice(0, 3).join(' ') };
+}
+
+function verifyText(text, profile) {
+  if (!profile.verify) return { ok: true, skipped: true };
+  const first = runSyntaxCheck(profile.verify, text);
+  if (first.ok || first.skipped) return first;
+  if (profile.verify === 'js') {
+    const esm = runSyntaxCheck('jsm', text);
+    if (esm.ok) return esm;
+  }
+  return first;
+}
+
+function isSkippedName(name) {
+  if (SKIP_FILES.has(name)) return true;
+  return SKIP_NAME_PATTERNS.some((re) => re.test(name));
+}
+
+function expandTargets(targets, extraExcludes) {
+  const files = [];
+  const skipped = [];
+  const excludes = new Set([...DEFAULT_EXCLUDES, ...extraExcludes]);
+
+  function visit(target) {
+    let stat;
+    try {
+      stat = fs.lstatSync(target);
+    } catch (error) {
+      skipped.push({ path: target, reason: error.message });
+      return;
+    }
+    if (stat.isSymbolicLink()) {
+      skipped.push({ path: target, reason: 'symlink' });
+      return;
+    }
+    if (stat.isDirectory()) {
+      if (excludes.has(path.basename(target))) return;
+      let entries;
+      try {
+        entries = fs.readdirSync(target, { withFileTypes: true });
+      } catch (error) {
+        skipped.push({ path: target, reason: error.message });
+        return;
+      }
+      for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        visit(path.join(target, entry.name));
+      }
+      return;
+    }
+    if (!stat.isFile()) return;
+    if (excludes.has(path.basename(target))) {
+      skipped.push({ path: target, reason: 'excluded' });
+      return;
+    }
+    if (isSkippedName(path.basename(target))) {
+      skipped.push({ path: target, reason: 'generated or lock file' });
+      return;
+    }
+    if (stat.size > MAX_BYTES) {
+      skipped.push({ path: target, reason: `larger than ${MAX_BYTES} bytes` });
+      return;
+    }
+    files.push({ path: target, stat });
+  }
+
+  for (const target of targets) visit(target);
+  return { files, skipped };
+}
+
+function readSource(filePath, stat) {
+  let buffer;
+  try {
+    buffer = fs.readFileSync(filePath);
+  } catch (error) {
+    return { error: error.message, failed: true };
+  }
+  if (buffer.includes(0)) return { error: 'binary file' };
+  const text = buffer.toString('utf8');
+  if (!Buffer.from(text, 'utf8').equals(buffer)) return { error: 'not valid UTF-8' };
+  return { text, stat };
+}
+
+function writeAtomically(filePath, text, stat) {
+  const directory = path.dirname(filePath);
+  const temp = path.join(directory, `.${path.basename(filePath)}${WRITE_SUFFIX}${process.pid}.${Date.now()}`);
+  try {
+    fs.writeFileSync(temp, text, { mode: stat.mode & 0o7777 });
+  } catch (error) {
+    return { error: error.message };
+  }
+  let current;
+  try {
+    current = fs.statSync(filePath);
+  } catch (error) {
+    try {
+      fs.unlinkSync(temp);
+    } catch (cleanupError) {
+      void cleanupError;
+    }
+    return { error: error.message };
+  }
+  if (current.size !== stat.size || current.mtimeMs !== stat.mtimeMs) {
+    try {
+      fs.unlinkSync(temp);
+    } catch (cleanupError) {
+      void cleanupError;
+    }
+    return { error: 'changed during the run' };
+  }
+  try {
+    fs.renameSync(temp, filePath);
+  } catch (error) {
+    try {
+      fs.unlinkSync(temp);
+    } catch (cleanupError) {
+      void cleanupError;
+    }
+    return { error: error.message };
+  }
+  return { error: null };
+}
+
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function runCli(argv) {
+  const options = { write: false, check: false, verify: true, verbose: false, excludes: [], targets: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h') {
+      process.stdout.write(helpText());
+      return 0;
+    }
+    if (arg === '--self-test') return runSelfTests();
+    if (arg === '--write' || arg === '-w') {
+      options.write = true;
+      continue;
+    }
+    if (arg === '--dry-run' || arg === '-n') {
+      options.write = false;
+      continue;
+    }
+    if (arg === '--check') {
+      options.check = true;
+      continue;
+    }
+    if (arg === '--no-verify') {
+      options.verify = false;
+      continue;
+    }
+    if (arg === '--verbose') {
+      options.verbose = true;
+      continue;
+    }
+    if (arg === '--exclude') {
+      const value = argv[++i];
+      if (!value) return usageError('--exclude needs a comma-separated list');
+      options.excludes.push(...value.split(',').map((item) => item.trim()).filter(Boolean));
+      continue;
+    }
+    if (arg === '--') {
+      options.targets.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg.startsWith('-')) return usageError(`unknown option: ${arg}`);
+    options.targets.push(arg);
+  }
+  if (options.write && options.check) return usageError('--write and --check are mutually exclusive');
+  if (options.targets.length === 0) return usageError('no path given');
+
+  const { files, skipped } = expandTargets(options.targets, options.excludes);
+  const totals = { files: 0, comments: 0, bytes: 0, kept: 0 };
+  const lines = [];
+  let failures = 0;
+  for (const entry of files) {
+    const source = readSource(entry.path, entry.stat);
+    if (source.error) {
+      if (source.failed) failures++;
+      if (options.verbose) skipped.push({ path: entry.path, reason: source.error });
+      continue;
+    }
+    const profile = detectProfile(entry.path, source.text);
+    if (!profile) {
+      if (options.verbose) skipped.push({ path: entry.path, reason: 'unknown language' });
+      continue;
+    }
+    const result = stripComments(source.text, profile);
+    if (result.error) {
+      failures++;
+      skipped.push({ path: entry.path, reason: result.error });
+      continue;
+    }
+    totals.kept += result.kept.length;
+    if (result.cuts.length === 0) {
+      totals.files++;
+      continue;
+    }
+    const removedBytes = source.text.length - result.output.length;
+    const relative = path.relative(process.cwd(), entry.path) || entry.path;
+    let line = `${relative}: ${result.cuts.length} comment(s), ${formatBytes(removedBytes)}`;
+    if (result.kept.length > 0) line += `, kept ${result.kept.length} directive(s)`;
+    lines.push(line);
+    if (result.kept.length > 0 && options.verbose) {
+      for (const directive of result.kept) lines.push(`  kept: ${directive.replace(/\s+/g, ' ').slice(0, 120)}`);
+    }
+    if (!options.check && options.verify && !result.jsx) {
+      const verification = verifyText(result.output, profile);
+      if (!verification.ok) {
+        failures++;
+        skipped.push({ path: entry.path, reason: `syntax check failed: ${verification.reason}` });
+        continue;
+      }
+    }
+    if (options.write) {
+      const written = writeAtomically(entry.path, result.output, entry.stat);
+      if (written.error) {
+        failures++;
+        skipped.push({ path: entry.path, reason: `write failed: ${written.error}` });
+        continue;
+      }
+    }
+    totals.files++;
+    totals.comments += result.cuts.length;
+    totals.bytes += removedBytes;
+  }
+
+  const writer = process.stdout;
+  for (const line of lines) writer.write(`${line}\n`);
+  if (options.verbose) {
+    for (const item of skipped) writer.write(`skipped: ${path.relative(process.cwd(), item.path) || item.path} (${item.reason})\n`);
+  }
+  let summary = `${totals.files} file(s), ${totals.comments} comment(s), ${formatBytes(totals.bytes)}, ${totals.kept} directive(s) kept`;
+  if (failures > 0) summary += `, ${failures} failed`;
+  if (options.check) {
+    writer.write(`${summary}\n`);
+    return totals.comments > 0 || failures > 0 ? 1 : 0;
+  }
+  if (!options.write) writer.write(`${summary}\nno files changed; rerun with --write to apply\n`);
+  else writer.write(`${summary}\n`);
+  return failures > 0 ? 1 : 0;
+}
+
+function usageError(message) {
+  process.stderr.write(`comment-remover: ${message}\n`);
+  process.stderr.write('run comment-remover --help for usage\n');
+  return 2;
+}
+
+function helpText() {
+  return [
+    'Usage: comment-remover [options] <path>...',
+    '',
+    'Remove explanatory comments from code files under one or more paths. Directory',
+    'arguments are walked recursively; the default skip list excludes .git, node_modules,',
+    'third-party, vendor, dist, build, out, target, backups, tmp, var, virtualenvs and',
+    'caches. Machine-read directives (shebang, eslint-disable, @ts-expect-error,',
+    '# type: ignore, //go:build, SPDX/license headers, sourceMappingURL, ...) are kept and',
+    'reported, never removed. SQL `#` is an operator or temp-table sigil, not a comment;',
+    'MySQL `#` comments must be removed by hand.',
+    '',
+    'Options:',
+    '  -n, --dry-run      report what would change; write nothing (default)',
+    '  -w, --write        rewrite files in place (atomic replace; no backup)',
+    '      --check        exit 1 when any removable comment exists; write nothing',
+    '      --no-verify    skip the pre-write syntax check (node, python3, bash, zsh,',
+    '                     ruby, php, perl, gofmt when the checker is installed)',
+    '      --exclude LIST comma-separated directory/file names to skip (added to the',
+    '                     defaults)',
+    '      --verbose      list skipped files and the directives that were kept',
+    '  -h, --help         show this help',
+    '      --self-test    run the built-in lexer tests and exit',
+    '',
+    'Exit codes: 0 clean, 1 comments found under --check or a file failed,',
+    '2 usage error. Paths after `--` are treated literally.',
+    '',
+    'Run the dry run first. It changes nothing, and the summary names every file it',
+    'would rewrite. There is no automatic backup: use git, or copy the tree, before',
+    '--write.',
+    '',
+  ].join('\n');
+}
+
+function fixture(name, profile, input, expected) {
+  return { name, profile, input, expected };
+}
+
+function runSelfTests() {
+  const js = C_PROFILES['.js'];
+  const tsx = C_PROFILES['.tsx'];
+  const py = HASH_PROFILES['.py'];
+  const sh = HASH_PROFILES['.sh'];
+  const yaml = HASH_PROFILES['.yaml'];
+  const sql = HASH_PROFILES['.sql'];
+  const css = HASH_PROFILES['.css'];
+  const scss = HASH_PROFILES['.scss'];
+  const vue = HASH_PROFILES['.vue'];
+  const rust = C_PROFILES['.rs'];
+  const cpp = C_PROFILES['.cpp'];
+  const go = C_PROFILES['.go'];
+  const make = FILENAME_PROFILES.get('Makefile');
+  const rb = HASH_PROFILES['.rb'];
+  const ps1 = HASH_PROFILES['.ps1'];
+  const lua = HASH_PROFILES['.lua'];
+  const hs = HASH_PROFILES['.hs'];
+  const el = HASH_PROFILES['.el'];
+  const bat = HASH_PROFILES['.bat'];
+  const toml = HASH_PROFILES['.toml'];
+  const ini = HASH_PROFILES['.ini'];
+  const csharp = C_PROFILES['.cs'];
+
+  const cases = [
+    fixture('js line and block', js,
+      'const a = 1; // one\n// two\n/* three */\nconst url = "http://x/#y";\n',
+      'const a = 1;\nconst url = "http://x/#y";\n'),
+    fixture('js regex and template', js,
+      'const re = /a\\/\\/b/; // c\nconst t = `${"#"}`; // d\n',
+      'const re = /a\\/\\/b/;\nconst t = `${"#"}`;\n'),
+    fixture('js shebang and directives', js,
+      '#!/usr/bin/env node\n// eslint-disable-next-line no-console\n/* prettier-ignore */\nconst a = 1; // c\n',
+      '#!/usr/bin/env node\n// eslint-disable-next-line no-console\n/* prettier-ignore */\nconst a = 1;\n'),
+    fixture('js license header', js,
+      '/* SPDX-License-Identifier: MIT */\nconst a = 1;\n',
+      '/* SPDX-License-Identifier: MIT */\nconst a = 1;\n'),
+    fixture('js trailing comment trims spaces', js,
+      'const a = 1;   // c\n',
+      'const a = 1;\n'),
+    fixture('js crlf', js,
+      'const a = 1; // c\r\n// d\r\n',
+      'const a = 1;\r\n'),
+    fixture('js bom', js,
+      '\uFEFFconst a = 1; // c\n',
+      '\uFEFFconst a = 1;\n'),
+    fixture('js unterminated', js,
+      'const a = "x;\n',
+      null),
+    fixture('tsx jsx comment', tsx,
+      'const el = <div>{/* c */}text</div>;\nconst lt = a < b; // c\n',
+      'const el = <div>{}text</div>;\nconst lt = a < b;\n'),
+    fixture('tsx nested and url text', tsx,
+      'const el = <div><span/>http://x</div>; // c\n',
+      'const el = <div><span/>http://x</div>;\n'),
+    fixture('tsx generic arrow', tsx,
+      'const f = <T,>(x: T) => x; // c\n',
+      'const f = <T,>(x: T) => x;\n'),
+    fixture('ts generic arrow', C_PROFILES['.ts'],
+      'const f = <T>(x: T): T => x; // c\n',
+      'const f = <T>(x: T): T => x;\n'),
+    fixture('python docstring', py,
+      'def f():\n    """Has # not a comment."""\n    return 1  # trailing\n',
+      'def f():\n    """Has # not a comment."""\n    return 1\n'),
+    fixture('python fstring', py,
+      'x = f"{a # b}"  # c\n',
+      'x = f"{a # b}"\n'),
+    fixture('python type ignore', py,
+      'x = 1  # type: ignore\n# noqa: E501\n',
+      'x = 1  # type: ignore\n# noqa: E501\n'),
+    fixture('shell heredoc', sh,
+      "cat <<'EOF'\n# not a comment\nEOF\n# comment\necho hi # tail\n",
+      "cat <<'EOF'\n# not a comment\nEOF\necho hi\n"),
+    fixture('shell hash operator', sh,
+      'echo ${#var}\necho $#\n',
+      'echo ${#var}\necho $#\n'),
+    fixture('shell ansi-c and escapes', sh,
+      "s=\${s//$'\\n'/ }\ns=\${s//[\\/\\\\:*?\\\"<>|]/}\n# c\n",
+      "s=\${s//$'\\n'/ }\ns=\${s//[\\/\\\\:*?\\\"<>|]/}\n"),
+    fixture('yaml block scalar', yaml,
+      'script: |\n  # content\nurl: http://x/#frag  # tail\n',
+      'script: |\n  # content\nurl: http://x/#frag\n'),
+    fixture('sql dollar quote', sql,
+      'SELECT $$-- not$$; -- c\n',
+      'SELECT $$-- not$$;\n'),
+    fixture('sql nested block', sql,
+      'SELECT 1; /* a /* b */ c */\n',
+      'SELECT 1;\n'),
+    fixture('css url and hex', css,
+      '.a { color: #fff; background: url(https://x/y.png) } /* c */\n',
+      '.a { color: #fff; background: url(https://x/y.png) }\n'),
+    fixture('scss line comment', scss,
+      '$c: red; // c\n',
+      '$c: red;\n'),
+    fixture('vue regions', HASH_PROFILES['.vue'],
+      '<template>\n  <div/>\n</template>\n<script>\nconst a = 1 // c\n</script>\n<style>\n.a { color: red } /* c */\n</style>\n',
+      '<template>\n  <div/>\n</template>\n<script>\nconst a = 1\n</script>\n<style>\n.a { color: red }\n</style>\n'),
+    fixture('rust raw string', rust,
+      'let s = r#"// not"#; // c\n',
+      'let s = r#"// not"#;\n'),
+    fixture('rust lifetimes', rust,
+      "fn f<'a>(x: &'a str) -> &'a str { x } // c\n",
+      "fn f<'a>(x: &'a str) -> &'a str { x }\n"),
+    fixture('ruby shift vs heredoc', rb,
+      'arr << y # c\n',
+      'arr << y\n'),
+    fixture('cpp raw string', cpp,
+      'auto s = R"x(// no)x"; // c\n',
+      'auto s = R"x(// no)x";\n'),
+    fixture('go raw string', go,
+      's := `// no` // c\n',
+      's := `// no`\n'),
+    fixture('makefile', make,
+      'all:\n\t# c\n\techo hi # tail\n\techo "hello # world"\n',
+      'all:\n\techo hi\n\techo "hello # world"\n'),
+    fixture('yaml list block scalar', yaml,
+      '- |\n  # content\n- x  # tail\n',
+      '- |\n  # content\n- x\n'),
+    fixture('ruby doc block', rb,
+      '=begin\ncomment\n=end\nputs 1 # c\n',
+      'puts 1\n'),
+    fixture('powershell here string', ps1,
+      '@"\n# not\n"@\n# c\nWrite-Host hi # tail\n',
+      '@"\n# not\n"@\nWrite-Host hi\n'),
+    fixture('lua long comment', lua,
+      '--[[ block\ncomment ]]\nprint(1) -- c\n',
+      'print(1)\n'),
+    fixture('haskell block', hs,
+      '{- block -}\nmain = print 1 -- c\n',
+      'main = print 1\n'),
+    fixture('lisp', el,
+      '; c\n(print 1) ; tail\n',
+      '(print 1)\n'),
+    fixture('batch', bat,
+      'REM c\n:: c\necho hi\n',
+      'echo hi\n'),
+    fixture('toml', toml,
+      'a = 1 # c\nb = """# no"""\n',
+      'a = 1\nb = """# no"""\n'),
+    fixture('ini', ini,
+      '; c\nkey = value ; tail\n',
+      'key = value\n'),
+    fixture('csharp verbatim', csharp,
+      'var p = @"C:\\x\\" // c;\nvar q = 1; // d\n',
+      'var p = @"C:\\x\\"\nvar q = 1;\n'),
+    fixture('inline spacing', js,
+      'const a = 1 /* c */ + 2;\n',
+      'const a = 1 + 2;\n'),
+    fixture('scss url', scss,
+      'a { background: url(https://x/y.png) } // c\n',
+      'a { background: url(https://x/y.png) }\n'),
+    fixture('sql hash operators', sql,
+      "SELECT data #> '{a,b}' FROM #temp; -- c\nSELECT 1--2;\n",
+      "SELECT data #> '{a,b}' FROM #temp;\nSELECT 1--2;\n"),
+    fixture('julia block comment', HASH_PROFILES['.jl'],
+      'x = 1 #= note =# + 2\n#=\ndoc\n=#\n',
+      'x = 1 + 2\n'),
+    fixture('c line continuation', C_PROFILES['.c'],
+      '// long comment \\\nstill comment\nint x = 1;\n',
+      'int x = 1;\n'),
+    fixture('ini quoted hash', ini,
+      'key = "a # b"\n',
+      'key = "a # b"\n'),
+    fixture('make quoted hash', make,
+      "all:\n\techo '# hi'\n",
+      "all:\n\techo '# hi'\n"),
+    fixture('html script html-comment strings', HASH_PROFILES['.html'],
+      '<script>\nconst a = "<!--";\nconst b = "-->>";\n</script>\n',
+      '<script>\nconst a = "<!--";\nconst b = "-->>";\n</script>\n'),
+    fixture('php inline html', C_PROFILES['.php'],
+      '<?php $x = 1; ?>\n<p> #tag</p>\n<?php # c ?>\n',
+      '<?php $x = 1; ?>\n<p> #tag</p>\n<?php ?>\n'),
+    fixture('php heredoc semicolon', C_PROFILES['.php'],
+      '<?php $x = <<<EOT\n// not\nEOT;\n# c\n',
+      '<?php $x = <<<EOT\n// not\nEOT;\n'),
+    fixture('ruby percent literal', rb,
+      'x = %r{a # b}\n# c\n',
+      'x = %r{a # b}\n'),
+    fixture('ruby regex literal', rb,
+      'x =~ /a # b/ # tail\n',
+      'x =~ /a # b/\n'),
+    fixture('cpp digit separator', cpp,
+      "int x = 1'000'000; // c\n",
+      "int x = 1'000'000;\n"),
+    fixture('csharp raw string', csharp,
+      'var s = """\n// not\n"""; // c\n',
+      'var s = """\n// not\n""";\n'),
+    fixture('bom first comment', js,
+      '\uFEFF// c\nconst a = 1;\n',
+      '\uFEFFconst a = 1;\n'),
+    fixture('directive clang-format', js,
+      '// clang-format off\n//nolint:gocyclo\nconst a = 1; // c\n',
+      '// clang-format off\n//nolint:gocyclo\nconst a = 1;\n'),
+    fixture('directive rubocop', rb,
+      '# rubocop:disable Style\nputs 1 # c\n',
+      '# rubocop:disable Style\nputs 1\n'),
+    fixture('license bsd header', C_PROFILES['.c'],
+      '/* Redistribution and use in source and binary forms, with or without\n   modification, are permitted. */\nint x;\n',
+      '/* Redistribution and use in source and binary forms, with or without\n   modification, are permitted. */\nint x;\n'),
+    fixture('elisp char semicolon', el,
+      '(setq c ?;) ; tail\n',
+      '(setq c ?;)\n'),
+    fixture('zsh glob qualifier', sh,
+      '[[ $x == (#i)foo ]] # c\n',
+      '[[ $x == (#i)foo ]]\n'),
+    fixture('shell escaped heredoc', sh,
+      'cat <<\\EOF\n# not a comment\nEOF\n# c\n',
+      'cat <<\\EOF\n# not a comment\nEOF\n'),
+    fixture('directive endregion', js,
+      '//#region a\nconst x = 1; // c\n//#endregion\n',
+      '//#region a\nconst x = 1;\n//#endregion\n'),
+    fixture('license isc header', C_PROFILES['.c'],
+      '/* Permission to use, copy, modify, and/or distribute this software for any\n   purpose with or without fee is hereby granted. */\nint x; // c\n',
+      '/* Permission to use, copy, modify, and/or distribute this software for any\n   purpose with or without fee is hereby granted. */\nint x;\n'),
+    fixture('perl spaced heredoc', HASH_PROFILES['.pl'],
+      'print << "EOT";\n# not a comment\nEOT\n# c\n',
+      'print << "EOT";\n# not a comment\nEOT\n'),
+    fixture('ruby spaced heredoc', rb,
+      'puts <<~ "EOT"\n# not a comment\nEOT\n# c\n',
+      'puts <<~ "EOT"\n# not a comment\nEOT\n'),
+    fixture('dockerfile heredoc', FILENAME_PROFILES.get('Dockerfile'),
+      'COPY <<EOF /etc/app.conf\n# content\nkey=value\nEOF\n# c\n',
+      'COPY <<EOF /etc/app.conf\n# content\nkey=value\nEOF\n'),
+    fixture('html attribute comment text', HASH_PROFILES['.html'],
+      '<div title="<!--"></div>\n<p>--></p>\n',
+      '<div title="<!--"></div>\n<p>--></p>\n'),
+    fixture('html textarea raw text', HASH_PROFILES['.html'],
+      '<textarea><!--</textarea>\n',
+      '<textarea><!--</textarea>\n'),
+    fixture('shell multiple heredocs', sh,
+      'cat <<A <<B\n# a\nA\n# b\nB\n# c\n',
+      'cat <<A <<B\n# a\nA\n# b\nB\n'),
+    fixture('perl regex hash', HASH_PROFILES['.pl'],
+      'if ($x =~ / # /) { print 1; } # c\n',
+      'if ($x =~ / # /) { print 1; }\n'),
+    fixture('postfix increment division', js,
+      'n++ / 2; // c\n',
+      'n++ / 2;\n'),
+  ];
+
+  let failed = 0;
+  for (const testCase of cases) {
+    const result = stripComments(testCase.input, testCase.profile);
+    if (testCase.expected === null) {
+      if (result.error) {
+        process.stdout.write(`ok   ${testCase.name}\n`);
+      } else {
+        failed++;
+        process.stdout.write(`FAIL ${testCase.name}: expected an error, got output ${JSON.stringify(result.output)}\n`);
+      }
+      continue;
+    }
+    if (result.error) {
+      failed++;
+      process.stdout.write(`FAIL ${testCase.name}: unexpected error ${result.error}\n`);
+      continue;
+    }
+    if (result.output !== testCase.expected) {
+      failed++;
+      process.stdout.write(`FAIL ${testCase.name}\n  expected ${JSON.stringify(testCase.expected)}\n  actual   ${JSON.stringify(result.output)}\n`);
+      continue;
+    }
+    const again = stripComments(result.output, testCase.profile);
+    if (again.error || again.output !== result.output) {
+      failed++;
+      process.stdout.write(`FAIL ${testCase.name}: not idempotent\n`);
+      continue;
+    }
+    process.stdout.write(`ok   ${testCase.name}\n`);
+  }
+  process.stdout.write(`\n${cases.length - failed}/${cases.length} lexer tests passed\n`);
+  return failed === 0 ? 0 : 1;
+}
+
+process.exitCode = runCli(process.argv.slice(2));
