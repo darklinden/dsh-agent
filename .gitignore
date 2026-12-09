@@ -11,5 +11,8 @@ backups/
 bin/ai-bridge
 bin/ma
 bin/photocraft-cli
+bin/magpie
+bin/magpie.new
+bin/data
 assets/sillytavern
 assets/ai-write

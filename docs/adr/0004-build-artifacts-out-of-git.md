@@ -7,6 +7,8 @@ instead of a pinned version — see "Version selection" below. The `var/home/dsh
 below is superseded by ADR-0008 (`dsh-home/` is the DSH home root now). Amended
 2026-12-02: `install.sh` is now a symlink to `bin/dsh-upgrade`, and the Rust builds are
 skipped when `var/build/<binary>.commit` matches the submodule commit — see ADR-0014.
+Amended 2026-12-08: `bin/magpie` joins the release-managed binaries and is installed as a
+portable copy whose files live in `dsh-home/magpie`.
 
 ## Context
 
@@ -18,8 +20,8 @@ hand-managed and always stale after a rebuild.
 
 ## Decision
 
-`bin/ai-bridge`, `bin/ma`, and `bin/photocraft-cli` are gitignored and produced by one
-idempotent `install.sh` at the repository root:
+`bin/ai-bridge`, `bin/ma`, `bin/photocraft-cli` and `bin/magpie` are gitignored and
+produced by one idempotent `install.sh` at the repository root:
 
 - `git submodule update --init --recursive`
 - `cargo build --release --manifest-path third-party/<repo>/Cargo.toml`, then
@@ -29,6 +31,11 @@ idempotent `install.sh` at the repository root:
 - fetch `photocraft-cli` from the `storytold/photocraft` GitHub release
   (`photocraft-cli-<ver>-macos-universal.zip`), unpack, install to `bin/photocraft-cli`,
   skipping the download when the installed `--version` already matches
+- fetch `magpie-cli` from the `yetone/magpie` GitHub release
+  (`magpie-cli-<os>-<arch>`), verify it against the release's `SHA256SUMS`, install to
+  `bin/magpie`, and link `bin/data` to `dsh-home/magpie` so magpie runs portable and
+  keeps its settings, providers and logins in this repository; skip the download when
+  the installed `--version` already matches
 - create `var/logs/{ai-bridge,ma}` and `var/home/dsh`
 - report whether `bin/` is on `PATH`, without editing shell configuration
 
@@ -45,6 +52,22 @@ gitignored anyway, so there is no history to protect.
 > A version bump is therefore a smoke test of three arguments, not a compatibility
 > project. `PHOTOCRAFT_CLI_VERSION=0.8.2 ./install.sh` reproduces the old behaviour.
 
+The `magpie-cli` version follows the same rule: the latest `yetone/magpie` release,
+resolved from the `/releases/latest` redirect, with `MAGPIE_CLI_VERSION` as the override.
+The binary is about 100 MB and upstream cuts releases every few minutes, so a pinned
+version is the practical choice when a refresh must not download again; `--no-magpie`
+skips the step. The comparison is equality, so a local build newer than the latest
+release is replaced on the next refresh unless `MAGPIE_CLI_VERSION` pins it.
+
+magpie has no dedicated `--config-dir`; it chooses its folder at startup from an absolute
+`XDG_CONFIG_HOME`, else `~/.config/magpie`, unless a `data/` folder or `.portable` marker
+sits beside the executable, which makes it portable. `magpie data move` can relocate the
+files but leaves a link where they were, and `XDG_CONFIG_HOME` affects every XDG app in
+that shell. The project therefore uses the portable form: `bin/data` is a relative symlink
+to `dsh-home/magpie`, so the files stay inside the gitignored `dsh-home/` tree. The
+download is verified against the release's `SHA256SUMS`; this copy's data folder is
+separate from a globally installed Magpie app's `~/.config/magpie`.
+
 ## Consequences
 
 - No binary provenance in git history; the source of every artifact is a submodule commit
@@ -54,5 +77,12 @@ gitignored anyway, so there is no history to protect.
 - `dsh-photocraft` now defaults `PHOTOCRAFT_CLI` to `$SCRIPT_DIR/photocraft-cli`; the old
   `/opt/home/Bin` default disappears with the `usrbin` cleanup, and the patch overlay
   resolves it through `DSH_AGENT_ROOT`.
+- magpie's portable data holds providers, keys and logins under `dsh-home/magpie`; that
+  tree is already gitignored, and `bin/data` is ignored as a link, so neither reaches a
+  commit. An existing `bin/data` that is not that link is never overwritten: the step
+  warns, records `magpie-portable-conflict`, and the run exits 1.
+- The downloaded magpie binary is staged as `bin/magpie.new`, run for `--version`, and
+  only then renamed over `bin/magpie`, so a binary for the wrong platform or a corrupt
+  download cannot replace a working copy.
 - `install.sh` never touches `~/.zshrc`, so `PATH` remains the user's decision and the
   single manual step in setup.

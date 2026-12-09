@@ -23,8 +23,10 @@
 #   3. bin/dsh-pi-tui-build for the default third-party/dsh-pi-tui checkout and
 #      for every checkout a profile links (ADR-0013)
 #   4. the latest photocraft-cli release (macOS; skipped elsewhere)
-#   5. npm install -g --allow-scripts=<list> @deepseek-ai/dsh@latest
-#   6. for every <homes-root>/*/profiles/* that has a package.json:
+#   5. the latest magpie-cli release (macOS/Linux; skipped elsewhere), installed
+#      portable so its files land in dsh-home/magpie
+#   6. npm install -g --allow-scripts=<list> @deepseek-ai/dsh@latest
+#   7. for every <homes-root>/*/profiles/* that has a package.json:
 #        <npm-prefix>/bin/dsh plugin --profile <profile> -- update
 #
 # In the default flow, profile updates deliberately use npm's own global dsh,
@@ -69,13 +71,16 @@
 #     in package.json; with it ranges (and major versions) can move.
 #
 # Options:
-#   -n, --check       report dsh, submodule, binary, TUI and profile update
-#                     availability; fetches, builds, installs and updates nothing
+#   -n, --check       report dsh, submodule, binary, TUI, photocraft, magpie
+#                     and profile update availability; downloads, builds,
+#                     installs and updates nothing
 #       --no-dsh      skip the global dsh upgrade
 #       --no-plugins  skip the profile plugin updates
 #       --no-submodules  skip the submodule init/update
 #       --no-build    skip the Rust and TUI builds
 #       --no-photocraft  skip the photocraft-cli check/download
+#       --no-magpie    skip the magpie-cli check/download
+#       --no-magpie-portable  do not create or maintain the bin/data link
 #   -L, --latest      pass --latest to pnpm update (not valid with --check)
 #   -h, --help        show this help
 #
@@ -89,6 +94,11 @@
 #                             (default <repo>/backups/dsh-upgrade)
 #   PHOTOCRAFT_CLI            local photocraft-cli binary, installed as-is
 #   PHOTOCRAFT_CLI_VERSION    photocraft-cli version (default: the latest release)
+#   MAGPIE_CLI_VERSION        magpie-cli version (default: the latest release)
+#   MAGPIE_CLI_PORTABLE       set 0 to leave bin/data alone (an unlinked magpie
+#                             uses $XDG_CONFIG_HOME/magpie, else
+#                             ~/.config/magpie); default 1, portable files in
+#                             dsh-home/magpie
 #
 # Exit status: 0 all requested steps succeeded (or --check completed);
 # 1 a step failed; 2 a usage error.
@@ -122,6 +132,9 @@ STAMP="$(date +%Y%m%dT%H%M%S).$$"
 PHOTOCRAFT_VERSION="${PHOTOCRAFT_CLI_VERSION:-}"
 PHOTOCRAFT_BIN="${PHOTOCRAFT_CLI:-}"
 PHOTOCRAFT_TMP=""
+MAGPIE_VERSION="${MAGPIE_CLI_VERSION:-}"
+MAGPIE_CLI_PORTABLE="${MAGPIE_CLI_PORTABLE:-1}"
+MAGPIE_TMP=""
 
 MODE=update
 DO_DSH=1
@@ -129,6 +142,7 @@ DO_PLUGINS=1
 DO_SUBMODULES=1
 DO_BUILD=1
 DO_PHOTOCRAFT=1
+DO_MAGPIE=1
 LATEST=0
 DFAILED=0
 SUBMODULES_MOVED=0
@@ -156,6 +170,8 @@ Default run:
   cargo build --release -> bin/ai-bridge, bin/ma   (skipped when the commit stamp matches)
   bin/dsh-pi-tui-build <checkout>                  (default checkout + linked ones)
   photocraft-cli latest release                    (macOS; skipped elsewhere)
+  magpie-cli latest release -> bin/magpie          (macOS/Linux; skipped elsewhere)
+  bin/data -> dsh-home/magpie                      (magpie's portable config)
   npm install -g --allow-scripts=<list> @deepseek-ai/dsh@latest
   dsh plugin --profile <profile> -- update         (every profile)
 
@@ -167,13 +183,16 @@ runs; a failed update prints the exact commands that restore them and reinstall
 the previous node_modules. A profile that fails does not stop the others.
 
 Options:
-  -n, --check          report update availability; fetches, builds, installs
+  -n, --check          report update availability; downloads, builds, installs
                        and updates nothing
       --no-dsh         skip the global dsh upgrade
       --no-plugins     skip the profile plugin updates
       --no-submodules  skip the submodule init/update
       --no-build       skip the Rust and TUI builds
       --no-photocraft  skip the photocraft-cli check/download
+      --no-magpie      skip the magpie-cli check/download
+      --no-magpie-portable
+                       do not create or maintain the bin/data link
   -L, --latest         pass --latest to pnpm update: cross the ranges already in
                        package.json (may cross major versions); not with --check
   -h, --help           show this help and exit
@@ -188,6 +207,11 @@ Environment:
                             (default <repo>/backups/dsh-upgrade)
   PHOTOCRAFT_CLI            local photocraft-cli binary, installed as-is
   PHOTOCRAFT_CLI_VERSION    photocraft-cli version (default: latest release)
+  MAGPIE_CLI_VERSION        magpie-cli version (default: latest release)
+  MAGPIE_CLI_PORTABLE       set 0 to leave bin/data alone (an unlinked magpie
+                            uses $XDG_CONFIG_HOME/magpie, else
+                            ~/.config/magpie); default 1, portable files in
+                            dsh-home/magpie
 
 Scope:
   * submodules are fast-forwarded with --ff-only; a dirty, diverged, or
@@ -202,6 +226,9 @@ Scope:
     follows its submodule and the profile update, like every other link:
     plugin; it has no build step;
   * profiles are <homes-root>/*/profiles/* with a package.json;
+  * magpie-cli is downloaded as a bare binary and verified against the
+    release's SHA256SUMS; bin/data is a symlink to dsh-home/magpie so the
+    portable copy keeps its settings, providers and logins in this repo;
   * --check runs `pnpm outdated` in each profile and changes no manifest;
   * an incompatible plugin is refused at boot; review the printed
     `dsh plugin ... allow-version` command before granting it;
@@ -760,7 +787,7 @@ cleanup_photocraft_tmp() {
     fi
     return 0
 }
-trap cleanup_photocraft_tmp EXIT
+trap 'cleanup_photocraft_tmp; cleanup_magpie_tmp' EXIT
 
 resolve_photocraft_version() {
     local final
@@ -902,6 +929,290 @@ install_photocraft() {
     return 0
 }
 
+cleanup_magpie_tmp() {
+    if [ -n "$MAGPIE_TMP" ] && [ -d "$MAGPIE_TMP" ]; then
+        if [ -x "$ROOT/bin/trash" ]; then
+            if ! "$ROOT/bin/trash" "$MAGPIE_TMP" >/dev/null 2>&1; then
+                warn "could not move $MAGPIE_TMP to the trash; left under tmp/."
+            fi
+        else
+            warn "bin/trash is missing; left $MAGPIE_TMP under tmp/."
+        fi
+        MAGPIE_TMP=""
+    fi
+    return 0
+}
+
+magpie_asset() {
+    local os arch
+    os=$(uname -s 2>/dev/null) || return 1
+    arch=$(uname -m 2>/dev/null) || return 1
+    case "$os" in
+        Darwin) os=darwin ;;
+        Linux) os=linux ;;
+        *) return 1 ;;
+    esac
+    case "$arch" in
+        x86_64|amd64) arch=amd64 ;;
+        arm64|aarch64) arch=arm64 ;;
+        *) return 1 ;;
+    esac
+    print -r -- "magpie-cli-$os-$arch"
+}
+
+resolve_magpie_version() {
+    local final tag
+    final=$(curl -fsSIL --max-time 25 \
+                --retry 3 --retry-delay 2 --retry-all-errors \
+                -o /dev/null -w '%{url_effective}' \
+                "https://github.com/yetone/magpie/releases/latest" 2>/dev/null) || return 1
+    case "$final" in
+        */releases/tag/v[0-9]*)
+            tag="${final##*/releases/tag/}"
+            print -r -- "${tag#v}"
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+magpie_version_at() {
+    local bin="$1" out
+    [ -x "$bin" ] || return 1
+    out=$("$bin" --version 2>/dev/null) || return 1
+    out="${out%%$'\n'*}"
+    out="${out##* }"
+    out="${out#v}"
+    [ -n "$out" ] || return 1
+    print -r -- "$out"
+}
+
+magpie_version_ok() {
+    [[ "$1" =~ '^[0-9]+(\.[0-9]+)*(-[0-9A-Za-z.]+)?(\+[0-9A-Za-z.]+)?$' ]]
+}
+
+magpie_portable_state() {
+    local data="$ROOT/bin/data" target="$ROOT/dsh-home/magpie" link
+    if [ -L "$data" ]; then
+        if [ -d "$target" ] && [ "$data" -ef "$target" ]; then
+            print -r -- linked
+        else
+            link=$(readlink "$data" 2>/dev/null)
+            case "$link" in
+                ../dsh-home/magpie|"$target") print -r -- dangling ;;
+                *) print -r -- conflict ;;
+            esac
+        fi
+    elif [ -e "$data" ]; then
+        print -r -- conflict
+    elif [ "$MAGPIE_CLI_PORTABLE" = 0 ]; then
+        print -r -- disabled
+    else
+        print -r -- missing
+    fi
+}
+
+ensure_magpie_portable() {
+    local data="$ROOT/bin/data" target="$ROOT/dsh-home/magpie" state
+    if [ "$MAGPIE_CLI_PORTABLE" = 0 ]; then
+        print "magpie-cli: portable config not managed"
+        return 0
+    fi
+    state=$(magpie_portable_state)
+    case "$state" in
+        linked)
+            print "magpie-cli: config -> dsh-home/magpie"
+            return 0
+            ;;
+        conflict)
+            warn "bin/data is not the dsh-home/magpie link; leaving magpie's current data folder alone."
+            SUMMARY+=("magpie-portable-conflict")
+            return 1
+            ;;
+    esac
+    if ! mkdir -p "$target"; then
+        err "could not create $target for magpie's portable config"
+        SUMMARY+=("magpie-portable-failed")
+        return 1
+    fi
+    chmod 700 "$target" 2>/dev/null || warn "could not chmod 700 $target"
+    if [ "$state" = dangling ]; then
+        print "magpie-cli: config -> dsh-home/magpie (link repaired)"
+        return 0
+    fi
+    if ln -s ../dsh-home/magpie "$data"; then
+        print "magpie-cli: config -> dsh-home/magpie (bin/data)"
+        return 0
+    fi
+    err "could not link bin/data to dsh-home/magpie"
+    SUMMARY+=("magpie-portable-failed")
+    return 1
+}
+
+magpie_failed() {
+    err "$1"
+    SUMMARY+=("magpie-failed")
+    DFAILED=1
+    cleanup_magpie_tmp
+    return 1
+}
+
+discard_magpie_new() {
+    [ -e "$ROOT/bin/magpie.new" ] || [ -L "$ROOT/bin/magpie.new" ] || return 0
+    if [ -x "$ROOT/bin/trash" ]; then
+        "$ROOT/bin/trash" "$ROOT/bin/magpie.new" >/dev/null 2>&1 \
+            || warn "could not move bin/magpie.new to the trash."
+    else
+        warn "bin/trash is missing; left bin/magpie.new in place."
+    fi
+    return 0
+}
+
+install_magpie() {
+    local asset have want url expected actual got
+    asset=$(magpie_asset) || {
+        warn "magpie-cli: no release asset for $(uname -s 2>/dev/null)/$(uname -m 2>/dev/null); skipping."
+        SUMMARY+=("magpie-skipped")
+        return 0
+    }
+    have=$(magpie_version_at "$ROOT/bin/magpie") || have=""
+    want="$MAGPIE_VERSION"
+    case "$want" in
+        v[0-9]*) want="${want#v}" ;;
+    esac
+    if [ -n "$want" ] && ! magpie_version_ok "$want"; then
+        magpie_failed "MAGPIE_CLI_VERSION=$MAGPIE_VERSION is not a plain version."
+        return 1
+    fi
+
+    if [ "$MODE" = check ]; then
+        if [ -z "$want" ] && command -v curl >/dev/null 2>&1; then
+            want=$(resolve_magpie_version 2>/dev/null) || want=""
+        fi
+        if [ -z "$have" ]; then
+            print "magpie-cli: not installed (latest: ${want:-unknown}; $asset)"
+            SUMMARY+=("magpie-missing")
+        elif [ -z "$want" ]; then
+            print "magpie-cli: $have (latest: unknown; $asset)"
+            SUMMARY+=("magpie-latest-unknown")
+        elif [ "$have" = "$want" ]; then
+            print "magpie-cli: $have (current; $asset)"
+            SUMMARY+=("magpie-current")
+        else
+            print "magpie-cli: $have -> $want ($asset)"
+            SUMMARY+=("magpie-outdated $have -> $want")
+        fi
+        case "$(magpie_portable_state)" in
+            linked) print "magpie-cli: config -> dsh-home/magpie" ;;
+            dangling) print "magpie-cli: config -> dsh-home/magpie (target missing)" ;;
+            conflict) print "magpie-cli: config -> bin/data (not the dsh-home/magpie link)" ;;
+            disabled) print "magpie-cli: portable config not managed" ;;
+            missing) print "magpie-cli: portable config not set up (bin/data -> dsh-home/magpie)" ;;
+        esac
+        return 0
+    fi
+
+    if [ -z "$want" ]; then
+        if ! command -v curl >/dev/null 2>&1; then
+            magpie_failed "curl not found; it is needed to fetch magpie-cli."
+            return 1
+        fi
+        print "magpie-cli: resolving the latest release"
+        want=$(resolve_magpie_version) || {
+            magpie_failed "could not resolve the latest magpie release — set MAGPIE_CLI_VERSION=x.y.z and re-run"
+            return 1
+        }
+    fi
+    if [ -z "$want" ] || ! magpie_version_ok "$want"; then
+        magpie_failed "magpie version '${want:-empty}' is not a plain version."
+        return 1
+    fi
+
+    if ! ensure_magpie_portable; then
+        DFAILED=1
+    fi
+
+    if [ "$have" = "$want" ]; then
+        print "magpie-cli: $want already installed"
+        SUMMARY+=("magpie-current")
+        return 0
+    fi
+
+    if ! command -v curl >/dev/null 2>&1; then
+        magpie_failed "curl not found"
+        return 1
+    fi
+    if ! command -v shasum >/dev/null 2>&1 && ! command -v sha256sum >/dev/null 2>&1; then
+        magpie_failed "neither shasum nor sha256sum is on PATH; refusing to install an unverified magpie-cli."
+        return 1
+    fi
+    if ! mkdir -p "$ROOT/tmp"; then
+        magpie_failed "could not create $ROOT/tmp for the download"
+        return 1
+    fi
+    MAGPIE_TMP=$(mktemp -d "$ROOT/tmp/magpie.XXXXXX") || {
+        magpie_failed "could not create a scratch directory under $ROOT/tmp"
+        return 1
+    }
+
+    url="https://github.com/yetone/magpie/releases/download/v${want}/${asset}"
+    print "magpie-cli: fetching $want ($asset)"
+    if ! curl -fL --progress-bar \
+            --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 20 \
+            "$url" -o "$MAGPIE_TMP/$asset"; then
+        magpie_failed "could not fetch $url — set MAGPIE_CLI_VERSION to a published version and re-run"
+        return 1
+    fi
+    if ! curl -fsSL \
+            --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 20 \
+            "https://github.com/yetone/magpie/releases/download/v${want}/SHA256SUMS" \
+            -o "$MAGPIE_TMP/SHA256SUMS"; then
+        magpie_failed "could not fetch SHA256SUMS for magpie $want"
+        return 1
+    fi
+    expected=$(awk -v name="$asset" '
+        {
+            sub(/\r$/, "")
+            n = $2
+            sub(/^\*/, "", n)
+            sub(/^\.\//, "", n)
+            if (n == name) { print $1; exit }
+        }
+    ' "$MAGPIE_TMP/SHA256SUMS")
+    if [ -z "$expected" ]; then
+        magpie_failed "SHA256SUMS for magpie $want has no entry for $asset"
+        return 1
+    fi
+    if command -v shasum >/dev/null 2>&1; then
+        actual=$(shasum -a 256 "$MAGPIE_TMP/$asset" | awk '{ print $1 }')
+    else
+        actual=$(sha256sum "$MAGPIE_TMP/$asset" | awk '{ print $1 }')
+    fi
+    if [ "$actual" != "$expected" ]; then
+        magpie_failed "checksum mismatch for $asset (expected $expected, got ${actual:-nothing})"
+        return 1
+    fi
+    if ! install -m 0755 "$MAGPIE_TMP/$asset" "$ROOT/bin/magpie.new"; then
+        discard_magpie_new
+        magpie_failed "could not stage bin/magpie.new; quit any running magpie and re-run"
+        return 1
+    fi
+    got=$(magpie_version_at "$ROOT/bin/magpie.new") || got=""
+    if [ -z "$got" ] || [ "$got" != "$want" ]; then
+        discard_magpie_new
+        magpie_failed "the downloaded magpie binary did not run as $want (got '${got:-nothing}'); the previous bin/magpie is kept."
+        return 1
+    fi
+    if ! mv -f "$ROOT/bin/magpie.new" "$ROOT/bin/magpie"; then
+        discard_magpie_new
+        magpie_failed "could not replace bin/magpie; quit any running magpie and re-run"
+        return 1
+    fi
+    print "magpie-cli -> bin/magpie (magpie $got)"
+    SUMMARY+=("magpie-installed $want")
+    cleanup_magpie_tmp
+    return 0
+}
+
 # ── argument parsing ────────────────────────────────────────────────────────
 while (( $# )); do
     case "$1" in
@@ -912,6 +1223,8 @@ while (( $# )); do
         --no-submodules) DO_SUBMODULES=0 ;;
         --no-build) DO_BUILD=0 ;;
         --no-photocraft) DO_PHOTOCRAFT=0 ;;
+        --no-magpie) DO_MAGPIE=0 ;;
+        --no-magpie-portable) MAGPIE_CLI_PORTABLE=0 ;;
         -L|--latest) LATEST=1 ;;
         --)
             shift
@@ -936,7 +1249,7 @@ while (( $# )); do
     shift
 done
 
-if (( ! DO_DSH && ! DO_PLUGINS && ! DO_SUBMODULES && ! DO_BUILD && ! DO_PHOTOCRAFT )); then
+if (( ! DO_DSH && ! DO_PLUGINS && ! DO_SUBMODULES && ! DO_BUILD && ! DO_PHOTOCRAFT && ! DO_MAGPIE )); then
     err "nothing to do: every step is disabled"
     exit 2
 fi
@@ -1017,6 +1330,11 @@ if (( DO_PHOTOCRAFT )); then
     print ""
     print "==> photocraft-cli"
     install_photocraft
+fi
+if (( DO_MAGPIE )); then
+    print ""
+    print "==> magpie-cli"
+    install_magpie
 fi
 
 # ── dsh ─────────────────────────────────────────────────────────────────────

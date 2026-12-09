@@ -47,8 +47,14 @@ which is kept together in `bin/` on purpose (ADR-0005).
 
 **`install.sh`** — symlink to `bin/dsh-upgrade`; both names run the same idempotent
 refresh: submodules, `bin/ai-bridge`/`bin/ma`, the TUI build, `bin/photocraft-cli`,
-`var/` + `dsh-home/`, the global dsh, and every profile's plugins. It never edits shell
-configuration.
+`bin/magpie`, `var/` + `dsh-home/`, the global dsh, and every profile's plugins. It never
+edits shell configuration.
+
+**portable magpie** — `bin/magpie`, fetched from `yetone/magpie` by `dsh-upgrade`, with
+`bin/data` symlinked to `dsh-home/magpie`. magpie treats a `data/` folder beside its
+executable as portable mode and keeps `settings.json`, `providers.json`, logins and the
+rest there; its data folder is separate from a globally installed Magpie app's
+`~/.config/magpie`.
 
 ## Guard
 

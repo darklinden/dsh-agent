@@ -46,9 +46,16 @@ submodule commit, the checkout is clean, and the binary exists; a real build is
 followed by `cargo clean` of the multi-GB `target/`), fetches `photocraft-cli`
 from its GitHub release (macOS only —
 elsewhere it warns and skips, or installs a binary you pass as
-`PHOTOCRAFT_CLI=/path/to/photocraft-cli`), creates `var/` and `dsh-home/`, then
-upgrades the global dsh and every profile. It never edits your shell
-configuration; add this line yourself, above any older copy of these scripts:
+`PHOTOCRAFT_CLI=/path/to/photocraft-cli`), fetches `magpie-cli` from
+`yetone/magpie` (macOS and Linux; skipped elsewhere), installs it as
+`bin/magpie`, creates `var/` and `dsh-home/`, then upgrades the global dsh and
+every profile. The magpie copy is portable: `bin/data` is a symlink to
+`dsh-home/magpie`, so its settings, providers and logins stay in this repo
+instead of the XDG config folder. Its data folder is separate from a globally
+installed Magpie app's. An existing `bin/data` that points elsewhere is left
+alone: the run reports the conflict and exits 1 rather than overwriting it. It
+never edits your shell configuration; add this line yourself, above any older
+copy of these scripts:
 
 ```sh
 export PATH="/path/to/dsh-agent/bin:$PATH"
@@ -56,9 +63,10 @@ export PATH="/path/to/dsh-agent/bin:$PATH"
 
 Requirements: `zsh` (every launcher and helper), `node`/`npm` for the global
 dsh, `pnpm` (profile installs and the TUI build), a Rust toolchain (`rustup`)
-when a binary needs rebuilding, `curl`/`unzip` for photocraft-cli, and `git` for
-submodules and the plugin install. `dsh` itself is installed or upgraded by this
-command.
+when a binary needs rebuilding, `curl` for photocraft-cli and magpie-cli,
+`unzip` for photocraft-cli, `shasum` or `sha256sum` for magpie-cli, and `git`
+for submodules and the plugin install. `dsh` itself is installed or upgraded by
+this command.
 
 ## Upgrade
 
@@ -67,7 +75,7 @@ dsh, then every profile's plugins:
 
 ```sh
 dsh-upgrade          # submodules, local binaries, dsh@latest, then every profile
-dsh-upgrade --check  # report submodule, binary, TUI, dsh and profile status
+dsh-upgrade --check  # report submodule, binary, TUI, photocraft, magpie, dsh and profile status
 ```
 
 Needs `node` and `pnpm` (`dsh plugin` forwards to pnpm); the dsh half also needs
@@ -88,11 +96,13 @@ versions included, not with `--check`); `--no-dsh` / `--no-plugins` run one part
 only.
 
 `--check` reports submodule state (against the last fetch), Rust and TUI build
-state, the installed photocraft-cli version, and `pnpm outdated`; it fetches,
-builds, installs and updates nothing.
+state, the installed photocraft-cli and magpie-cli versions (and magpie's
+portable config state), and `pnpm outdated`; it downloads, builds, installs and
+updates nothing.
 
-Scope: submodules, local binaries, the TUI build, the global dsh, and profile
-dependencies. Every submodule is fast-forwarded to its `.gitmodules` branch tip
+Scope: submodules, local binaries (the Rust builds, TUI, photocraft-cli and
+magpie-cli), the global dsh, and profile dependencies. Every submodule is
+fast-forwarded to its `.gitmodules` branch tip
 with `--ff-only`; a dirty, diverged, or wrongly-branched checkout is reported
 and skipped, never stashed, merge-committed or reset. Moving a submodule HEAD leaves the
 superproject's pointer uncommitted, so run `push-all` to record it — this
@@ -108,11 +118,12 @@ a failure instead of a boot on an old copy. The trash grant plugin has no build
 step: it follows its submodule and the profile update like every other `link:`
 plugin.
 
-`--no-submodules`, `--no-build` and `--no-photocraft` skip their steps;
-`--no-dsh` / `--no-plugins` run one part only. The Blender plugin is loaded by
-file path, so a dsh upgrade may need its rebuild. If dsh reports an
-incompatible plugin at boot, review the printed `dsh plugin ... allow-version`
-command before granting it.
+`--no-submodules`, `--no-build`, `--no-photocraft` and `--no-magpie` skip their
+steps; `--no-magpie-portable` leaves `bin/data` alone, so an unlinked copy uses
+`$XDG_CONFIG_HOME/magpie` or `~/.config/magpie`; `--no-dsh` / `--no-plugins`
+run one part only. The Blender plugin is loaded by file path, so a dsh upgrade
+may need its rebuild. If dsh reports an incompatible plugin at boot, review the
+printed `dsh plugin ... allow-version` command before granting it.
 
 Run it from a normal shell: an agent tool shell routes `git` through the suite
 guard, which blocks `git pull`/`git merge`, so the submodule step only
@@ -127,7 +138,7 @@ initialises missing checkouts and warns instead of moving existing pointers.
 | `dsh-jailbreak` | `dsh-agent` with the purge plugin installed into the profile |
 | `dsh-blender` | `dsh-agent` in the Blender home, with the Blender plugin row (needs the `dsh-blender-plugin` submodule built) |
 | `dsh-sillytavern` | `dsh-agent` in its own home with a SillyTavern AI preset imported as the active TUI prompt layer (no Web UI needed) |
-| `dsh-upgrade` | refresh submodules, `bin/ai-bridge`/`bin/ma`, the TUI build, the global dsh, and every plugin in `dsh-home/*/profiles/*`; `install.sh` is a symlink to it (see `--help`) |
+| `dsh-upgrade` | refresh submodules, `bin/ai-bridge`/`bin/ma`, the TUI build, `bin/photocraft-cli`, `bin/magpie`, the global dsh, and every plugin in `dsh-home/*/profiles/*`; `install.sh` is a symlink to it (see `--help`) |
 | `dsh-pi-tui-build` | build the local `dsh-pi-tui` checkout the profiles link (`--check` reports, `--force` rebuilds) |
 | `ai-bridge`, `ai-bridge-with-log` | the local model bridge, foreground or logged in the background |
 | `ccc`, `commit` | small helpers |

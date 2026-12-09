@@ -4,7 +4,8 @@
 
 Accepted (2026-12-02). Supersedes the part of ADR-0013 that says `dsh-upgrade`
 deliberately does not touch submodules, and amends ADR-0004's `install.sh`
-ownership of the local build products.
+ownership of the local build products. Amended 2026-12-08: `magpie-cli` joins the
+default refresh as a portable copy in `dsh-home/magpie`.
 
 ## Context
 
@@ -42,9 +43,10 @@ disappear.
    both invocation names compute the same `ROOT`.
 2. **Refresh order.** Default run:
    submodules → link audit → Rust binaries → TUI builds → `photocraft-cli` →
-   global dsh → every profile's plugins. Local products are built before the
-   dsh upgrade so a global-npm permission error cannot block the bootstrap; the
-   profile updates still run after dsh, so the new dsh resolves the profiles.
+   `magpie-cli` → global dsh → every profile's plugins. Local products are built
+   before the dsh upgrade so a global-npm permission error cannot block the
+   bootstrap; the profile updates still run after dsh, so the new dsh resolves
+   the profiles.
 3. **Submodules move.** Every submodule is initialised if missing, then
    fast-forwarded to its `.gitmodules` branch tip with `--ff-only`. A dirty,
    detached-without-branch, wrongly-branched, or diverged checkout is reported
@@ -62,12 +64,16 @@ disappear.
    It is refreshed by the submodule update and by the per-profile link audit plus
    `dsh plugin update`. The command does not add the plugin to profiles that do
    not already declare it; `dsh-agent` installs it on first use.
-6. **Read-only check.** `--check` does not fetch, pull, build, install, update,
-   or write a stamp. It reports submodule state against the last fetch, Rust and
-   TUI build state, the installed photocraft version, and `pnpm outdated`.
+6. **Read-only check.** `--check` does not pull, build, install, update, or
+   write a stamp (it may resolve a release version over the network). It
+   reports submodule state against the last fetch, Rust and TUI build state,
+   the installed photocraft and magpie versions, magpie's portable link, and
+   `pnpm outdated`.
 7. **Scope flags.** `--no-submodules`, `--no-build`, `--no-photocraft`,
-   `--no-dsh`, and `--no-plugins` narrow the run. `install.sh` is not a
-   separate install-only mode; both names run the same default flow.
+   `--no-magpie`, `--no-dsh`, and `--no-plugins` narrow the run;
+   `--no-magpie-portable` only stops creating or maintaining the `bin/data`
+   link. `install.sh` is not a separate install-only mode; both names run the
+   same default flow.
 
 ## Consequences
 
@@ -80,6 +86,8 @@ disappear.
 - A no-change refresh is fast: the Rust step is a stamp comparison, the TUI
   step is `dsh-pi-tui-build`'s stat pass, and photocraft is one release lookup.
   A changed Rust submodule is still a full rebuild because of `cargo clean`.
+  magpie is also one lookup, but its latest release moves every few minutes, so
+  an unpinned run may download about 100 MB; `MAGPIE_CLI_VERSION` pins it.
 - A dirty submodule fails the run and rebuilds its binary until it is committed
   or reverted. That is noisy on purpose: the command cannot know whether the
   dirty source is newer than the last build.
