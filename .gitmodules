@@ -12,7 +12,7 @@
 	branch = main
 [submodule "third-party/dsh-pi-tui"]
 	path = third-party/dsh-pi-tui
-	url = https://github.com/XMoon/dsh-pi-tui.git
+	url = https://github.com/darklinden/dsh-pi-tui.git
 	branch = main
 [submodule "third-party/dsh-blender-plugin"]
 	path = third-party/dsh-blender-plugin
