@@ -673,7 +673,7 @@ cat <<'YAML'
 # 262144 default for a hand-declared model.
 - id: llm-pi-ai
   config: !!js >-
-    (() => ({ providers: { 'dsa': { displayName: 'DDD Gateway', apiKeyEnv: 'DDD_AUTH_TOKEN', api: process.env.DDD_PROTOCOL, baseURL: process.env.DDD_BASE_URL, models: [{ id: process.env.DDD_MODEL, contextWindow: Number(process.env.DDD_CONTEXT_WINDOW), input: ['text', 'image'] }] } } }))()
+    (() => ({ providers: { 'dsa': { displayName: 'DDD Gateway', apiKeyEnv: 'DDD_AUTH_TOKEN', api: process.env.DDD_PROTOCOL, baseURL: process.env.DDD_BASE_URL, models: [{ id: process.env.DDD_MODEL, contextWindow: (() => { const n = Number(process.env.DDD_CONTEXT_WINDOW); return Number.isInteger(n) && n > 0 ? n : 262144 })(), input: ['text', 'image'] }] } } }))()
 
 # The package inventory rides official DeepSeek requests as diagnostic
 # metadata; pin the TUI's opt-in off against any layer below this overlay.
@@ -778,6 +778,7 @@ fi
 RUN_ROOT="$DSH_HOME_DIR/run/dsh-pi-tui"
 if [ -d "$RUN_ROOT" ]; then
     DSH_VERSION_NOW="$(dsh --version 2>/dev/null | head -1)"
+    PROFILE_REAL="$(node -e 'const fs = require("node:fs"); try { process.stdout.write(fs.realpathSync(process.argv[1])) } catch { process.exit(1) }' "$PROFILE_DIR" 2>/dev/null)" || PROFILE_REAL=""
     STALE_HOSTS="$(node -e '
         const fs = require("node:fs"), path = require("node:path");
         const root = process.argv[1];
@@ -786,15 +787,19 @@ if [ -d "$RUN_ROOT" ]; then
             let instance;
             try { instance = JSON.parse(fs.readFileSync(file, "utf8")) } catch { continue }
             process.stdout.write([instance.hostPid ?? "-", instance.dshVersion ?? "-",
-                instance.bundleVersion ?? "-", instance.protocol ?? "-"].join("\t") + "\n");
+                instance.bundleVersion ?? "-", instance.protocol ?? "-",
+                instance.profileRealpath ?? ""].join("\t") + "\n");
         }
     ' "$RUN_ROOT" 2>/dev/null)"
-    while IFS=$'\t' read -r host_pid host_dsh host_bundle host_proto; do
+    while IFS=$'\t' read -r host_pid host_dsh host_bundle host_proto host_profile_real; do
         [ -n "$host_pid" ] || continue
+        if [ -z "$host_profile_real" ] || [ -z "$PROFILE_REAL" ] || [ "$host_profile_real" != "$PROFILE_REAL" ]; then
+            continue
+        fi
         kill -0 "$host_pid" 2>/dev/null || continue
         [ "$host_dsh" = "$DSH_VERSION_NOW" ] && continue
-        echo "dsh-pi-tui: WARNING — a stale Host (pid $host_pid, dsh $host_dsh, bundle $host_bundle, protocol $host_proto) still owns this home's local registry while this launcher runs dsh ${DSH_VERSION_NOW:-unknown}; the Client will fail with HOST_PROTOCOL_INCOMPATIBLE / HOST_START_TIMEOUT. Stop it first:" >&2
-        echo "  kill $host_pid" >&2
+        echo "dsh-pi-tui: WARNING — a stale Host (pid $host_pid, dsh $host_dsh, bundle $host_bundle, protocol $host_proto) still owns this profile's local registry while this launcher runs dsh ${DSH_VERSION_NOW:-unknown}; the Client will fail with HOST_PROTOCOL_INCOMPATIBLE / HOST_START_TIMEOUT. Stop it first:" >&2
+        echo "  DSH_HOME=${(q)DSH_HOME_DIR} dsh --profile ${(q)PROFILE} daemon stop" >&2
     done <<< "$STALE_HOSTS"
 fi
 
@@ -998,5 +1003,5 @@ if [ "$HOME_PATCH_STATE" = "on" ]; then
 else
     echo "Composition: --patch overlays $OVERLAY (Client only; home layer $HOME_PATCH_STATE)"
 fi
-export DSH_PI_TUI_BACKEND="${DSH_PI_TUI_BACKEND:-direct}"
+export DSH_PI_TUI_BACKEND="${DSH_PI_TUI_BACKEND:-daemon}"
 exec dsh --profile "$PROFILE" "${PATCH_ARGS[@]}" "${PRESET_ARG[@]}" "${SESSION_ARG[@]}" "$@"

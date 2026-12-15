@@ -134,6 +134,7 @@ initialises missing checkouts and warns instead of moving existing pointers.
 | command | what it does |
 |---|---|
 | `dsh-agent` | a DSH session with its own home, endpoint, preset, guard and an `AGENTS.md` symlinked to the repo template |
+| `dsh-stop` | list running or stop the `dsh-pi-tui` Daemon Hosts under `dsh-home/` (`-l`, `<home>`, `--all`) |
 | `dsh-photocraft` | `dsh-agent` with the Photocraft automation scope |
 | `dsh-jailbreak` | `dsh-agent` with the purge plugin installed into the profile |
 | `dsh-blender` | `dsh-agent` in the Blender home, with the Blender plugin row (needs the `dsh-blender-plugin` submodule built) |
@@ -189,11 +190,45 @@ at the first request with `MISSING_CREDENTIAL`. `DSH_HOME_PATCH=off` returns to
 The home layer also means a plain `dsh --profile pi-tui` in that home inherits
 the deployment route. The rows hold environment-variable *names*, never keys.
 
-A Host left behind by another dsh release still owns this home's local registry.
-The launcher reports it — pid, recorded dsh/bundle versions — with the exact
-`kill` command, instead of letting the Client die with
-`HOST_PROTOCOL_INCOMPATIBLE` / `HOST_START_TIMEOUT`; it never kills the process
-itself, because that Host may serve a session in another terminal.
+A Host left behind by another dsh release still owns this profile's local
+registry. The launcher reports it — pid, recorded dsh/bundle versions — with
+the exact `DSH_HOME=... dsh --profile ... daemon stop` command for that profile,
+instead of letting the Client die with `HOST_PROTOCOL_INCOMPATIBLE` /
+`HOST_START_TIMEOUT`; it never kills the process itself, because that Host may
+serve a session in another terminal.
+
+## Daemon lifecycle
+
+`dsh-agent` defaults to the `dsh-pi-tui` Daemon backend; an explicit
+`DSH_PI_TUI_BACKEND` still overrides that default for one launch, and newer
+`dsh-pi-tui` builds reject the retired `direct` value. Each Profile has one
+Host; `dsh-agent` normally launches `pi-tui`, so a home has one Host in the
+usual case. Several TUIs started from the same home and Profile are clients of
+that Host and can run independent Sessions, while different homes or Profiles
+have separate Hosts. `/exit` or closing the terminal disconnects only that
+client: the Host and any work it is still running keep going.
+
+`dsh-stop` finds installed TUI profiles under `dsh-home/`, checks their Daemon
+instance records and Host PIDs, and asks the official read-only `daemon status`
+command to confirm that those Hosts are still running. It manages the confirmed
+repo-local Hosts through DSH's authenticated control command; it never kills a
+PID.
+
+```sh
+dsh-stop -l          # list running <home><TAB><profile> pairs
+dsh-stop dsh-agent   # stop every running dsh-pi-tui profile Host in that home
+dsh-stop --all       # stop every running dsh-pi-tui Host in this checkout
+```
+
+`-l` prints nothing when no Host is running. Naming an installed home whose
+Hosts are already stopped is a successful no-op. Stopping a Host interrupts its
+in-flight Turns and Jobs, but does not delete Sessions, history, credentials or
+profiles. Run it when retiring a Host after changing `.env` or generated
+configuration, or after updating the TUI or plugins: a running Host keeps the
+environment and build it started with. `--all` covers only running
+`dsh-pi-tui` Hosts discovered under this checkout's `dsh-home/`, not unrelated
+DSH processes. `dsh-agent` does not stop Hosts on exit, so multiple TUIs sharing
+a home do not terminate each other's work.
 
 ## The guard
 

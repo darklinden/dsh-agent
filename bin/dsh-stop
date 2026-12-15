@@ -1,0 +1,238 @@
+#!/usr/bin/env zsh
+
+set -u
+
+SCRIPT_DIR="$(realpath "$(dirname "$0")")"
+ROOT="$(dirname "$SCRIPT_DIR")"
+DSH_HOME_ROOT="$ROOT/dsh-home"
+PI_TUI_PKG='@xmoon76/dsh-pi-tui'
+
+typeset -a TARGET_HOMES TARGET_PROFILES RUNNING_HOMES RUNNING_PROFILES
+DISCOVERY_ERROR=0
+RUNTIME_ERROR=0
+DSH_BIN=""
+
+usage() {
+    print -r -- "Usage: dsh-stop -l | --list"
+    print -r -- "       dsh-stop <home>"
+    print -r -- "       dsh-stop --all"
+    print -r -- "       dsh-stop -h | --help"
+    print -r -- ""
+    print -r -- "List running or stop dsh-pi-tui Daemon Hosts in this checkout's dsh-home/."
+    print -r -- "  -l, --list   list running <home><TAB><profile> pairs"
+    print -r -- "  <home>       stop every running dsh-pi-tui profile Host in that home"
+    print -r -- "  --all        stop every running dsh-pi-tui Host"
+    print -r -- "Stopping uses dsh daemon stop and may interrupt in-flight work."
+}
+
+usage_error() {
+    print -u2 -r -- "dsh-stop: $1"
+    usage >&2
+    exit 2
+}
+
+if (( $# == 0 )); then
+    usage_error "missing mode"
+fi
+
+MODE=""
+TARGET=""
+while (( $# > 0 )); do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -l|--list)
+            [[ -z "$MODE" ]] || usage_error "choose exactly one of -l/--list, <home>, or --all"
+            MODE=list
+            ;;
+        --all)
+            [[ -z "$MODE" ]] || usage_error "choose exactly one of -l/--list, <home>, or --all"
+            MODE=all
+            ;;
+        -*)
+            usage_error "unknown option: $1"
+            ;;
+        *)
+            [[ -z "$MODE" ]] || usage_error "choose exactly one of -l/--list, <home>, or --all"
+            MODE=home
+            TARGET="$1"
+            ;;
+    esac
+    shift
+done
+
+if [[ "$MODE" == home ]]; then
+    if [[ -z "$TARGET" ]]; then
+        usage_error "home name must not be empty"
+    fi
+    case "$TARGET" in
+        .*|*[!A-Za-z0-9._-]*)
+            usage_error "invalid home name: $TARGET"
+            ;;
+    esac
+fi
+
+if ! command -v node >/dev/null 2>&1; then
+    print -u2 -r -- "dsh-stop: node is not on PATH"
+    exit 1
+fi
+
+DSH_BIN="$(command -v dsh 2>/dev/null)" || {
+    print -u2 -r -- "dsh-stop: dsh is not on PATH"
+    exit 1
+}
+
+discover_targets() {
+    local home_dir home profile_dir profile manifest mark
+    TARGET_HOMES=()
+    TARGET_PROFILES=()
+    DISCOVERY_ERROR=0
+    for home_dir in "$DSH_HOME_ROOT"/*(N/); do
+        home="${home_dir:t}"
+        case "$home" in
+            .*|*[!A-Za-z0-9._-]*)
+                continue
+                ;;
+        esac
+        for profile_dir in "$home_dir"/profiles/*(N/); do
+            profile="${profile_dir:t}"
+            manifest="$profile_dir/package.json"
+            [[ -f "$manifest" ]] || continue
+            if ! mark="$(node -e '
+                const fs = require("node:fs")
+                let p
+                try { p = JSON.parse(fs.readFileSync(process.argv[1], "utf8")) } catch { process.exit(1) }
+                const d = p && p.dependencies
+                if (d && typeof d === "object" && typeof d["@xmoon76/dsh-pi-tui"] === "string") process.stdout.write("tui")
+            ' "$manifest" 2>/dev/null)"; then
+                print -u2 -r -- "dsh-stop: WARNING — cannot read profile manifest $manifest; skipping"
+                DISCOVERY_ERROR=1
+                continue
+            fi
+            [[ "$mark" == "tui" ]] || continue
+            TARGET_HOMES+=("$home")
+            TARGET_PROFILES+=("$profile")
+        done
+    done
+}
+
+discover_targets
+
+if [[ "$MODE" == home ]]; then
+    KNOWN_HOME=0
+    for (( i = 1; i <= ${#TARGET_HOMES}; i++ )); do
+        if [[ "${TARGET_HOMES[$i]}" == "$TARGET" ]]; then
+            KNOWN_HOME=1
+            break
+        fi
+    done
+    if (( KNOWN_HOME == 0 )); then
+        print -u2 -r -- "dsh-stop: no $PI_TUI_PKG profile found for home '$TARGET'"
+        exit 1
+    fi
+fi
+
+target_running() {
+    local home="$1"
+    local profile="$2"
+    local scope_root="$DSH_HOME_ROOT/$home/run/dsh-pi-tui"
+    local profile_real pid instance candidate line host_state status_output status_rc
+    [[ -d "$scope_root" ]] || return 1
+    profile_real="$(node -e 'const fs = require("node:fs"); try { process.stdout.write(fs.realpathSync(process.argv[1])) } catch { process.exit(1) }' "$DSH_HOME_ROOT/$home/profiles/$profile" 2>/dev/null)" || return 1
+    [[ -n "$profile_real" ]] || return 1
+    candidate=0
+    for instance in "$scope_root"/*/instance.json(N); do
+        pid="$(node -e '
+            const fs = require("node:fs")
+            let r
+            try { r = JSON.parse(fs.readFileSync(process.argv[1], "utf8")) } catch { process.exit(1) }
+            if (!r || r.profileRealpath !== process.argv[2]) process.exit(1)
+            if (!Number.isSafeInteger(r.hostPid) || r.hostPid <= 0) process.exit(1)
+            try { process.kill(r.hostPid, 0) } catch { process.exit(1) }
+            process.stdout.write(String(r.hostPid))
+        ' "$instance" "$profile_real" 2>/dev/null)" || continue
+        if [[ -n "$pid" ]]; then
+            candidate=1
+            break
+        fi
+    done
+    (( candidate == 1 )) || return 1
+    status_rc=0
+    status_output="$(DSH_HOME="$DSH_HOME_ROOT/$home" DDD_CONTEXT_WINDOW=262144 "$DSH_BIN" --profile "$profile" daemon status 2>/dev/null </dev/null)" || status_rc=$?
+    host_state=""
+    for line in "${(@f)status_output}"; do
+        if [[ "$line" == host=* ]]; then
+            host_state="${line#host=}"
+        fi
+    done
+    if [[ -z "$host_state" ]]; then
+        print -u2 -r -- "dsh-stop: WARNING — cannot determine Host status for $home/$profile (exit $status_rc)"
+        RUNTIME_ERROR=1
+        return 1
+    fi
+    case "$host_state" in
+        ready|starting|incompatible|unresponsive)
+            return 0
+            ;;
+        stopped)
+            return 1
+            ;;
+        *)
+            print -u2 -r -- "dsh-stop: WARNING — Host status for $home/$profile is '$host_state'; treating it as unconfirmed (exit $status_rc)"
+            RUNTIME_ERROR=1
+            return 1
+            ;;
+    esac
+}
+
+RUNNING_HOMES=()
+RUNNING_PROFILES=()
+for (( i = 1; i <= ${#TARGET_HOMES}; i++ )); do
+    home="${TARGET_HOMES[$i]}"
+    profile="${TARGET_PROFILES[$i]}"
+    if [[ "$MODE" == home && "$home" != "$TARGET" ]]; then
+        continue
+    fi
+    if target_running "$home" "$profile"; then
+        RUNNING_HOMES+=("$home")
+        RUNNING_PROFILES+=("$profile")
+    fi
+done
+
+if [[ "$MODE" == list ]]; then
+    for (( i = 1; i <= ${#RUNNING_HOMES}; i++ )); do
+        printf '%s\t%s\n' "${RUNNING_HOMES[$i]}" "${RUNNING_PROFILES[$i]}"
+    done
+    (( DISCOVERY_ERROR == 0 && RUNTIME_ERROR == 0 )) || exit 1
+    exit 0
+fi
+
+FAILED=0
+ATTEMPTED=0
+for (( i = 1; i <= ${#RUNNING_HOMES}; i++ )); do
+    home="${RUNNING_HOMES[$i]}"
+    profile="${RUNNING_PROFILES[$i]}"
+    if [[ "$MODE" == home ]]; then
+        [[ "$home" == "$TARGET" ]] || continue
+    fi
+    ATTEMPTED=$((ATTEMPTED + 1))
+    print -r -- "dsh-stop: stopping $home/$profile"
+    DSH_HOME="$DSH_HOME_ROOT/$home" DDD_CONTEXT_WINDOW=262144 "$DSH_BIN" --profile "$profile" daemon stop </dev/null
+    rc=$?
+    if (( rc != 0 )); then
+        print -u2 -r -- "dsh-stop: failed to stop $home/$profile (exit $rc)"
+        FAILED=$((FAILED + 1))
+    fi
+done
+
+if (( ATTEMPTED == 0 && DISCOVERY_ERROR == 0 && RUNTIME_ERROR == 0 )); then
+    if [[ "$MODE" == home ]]; then
+        print -r -- "dsh-stop: no running $PI_TUI_PKG Host in home '$TARGET'"
+    else
+        print -r -- "dsh-stop: no running $PI_TUI_PKG Hosts found"
+    fi
+fi
+(( FAILED == 0 && DISCOVERY_ERROR == 0 && RUNTIME_ERROR == 0 )) || exit 1
+exit 0
