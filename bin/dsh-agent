@@ -5,16 +5,34 @@
 #
 # Permission rules (ADR-0011): the launcher installs the dsh-permission-rules
 # plugin into the profile on first use and mounts assets/permission-rules.patch.yml
-# as a second --patch overlay. DSH_PERMISSION_RULES=off skips it; a missing
+# as part of the composition below. DSH_PERMISSION_RULES=off skips it; a missing
 # plugin or a failed install costs a warning, never the boot.
 #
 # Trash grant: the launcher installs the dsh-sandbox-policy-trash plugin into
 # the profile on first use and mounts assets/sandbox-policy-trash.patch.yml as
-# an additional --patch overlay. It grants the OS trash directory (macOS ~/.Trash,
-# Linux XDG) as an additional writable root for workspace-write Sessions, so
-# bin/trash works without a per-command sandbox escalation.
+# an additional layer of that same composition. It grants the OS trash directory
+# (macOS ~/.Trash, Linux XDG) as an additional writable root for workspace-write
+# Sessions, so bin/trash works without a per-command sandbox escalation.
 # DSH_TRASH_GRANT=off skips it; a missing plugin or a failed install costs a
 # warning, never the boot.
+#
+# Computer Use: the launcher composes the official 0.3.x built-in ui-cua rows
+# (resolved from the installed @deepseek-ai/dsh-web-app/cua.patch.yml) and
+# enables ui-cua.enabled. A missing patch costs a warning, never the boot.
+#
+# Where the composition lives: $DSH_HOME/cordis.patch.yml, the home layer every
+# profile boot in that home reads. dsh composes bundles -> profile cordis.patch.yml
+# -> home cordis.patch.yml -> --patch overlays, so the home layer outranks the
+# profile and is still outranked by an explicit --patch. This placement is not
+# cosmetic: a split-host dsh-pi-tui (0.6.x) boots its Host process with the home
+# directory and NO launcher --patch at all (local-host-entry passes only its own
+# host-only patch; the Host candidate environment strips
+# SPLIT_PROCESS_EXTRA_PATCH), so a --patch-only route never reaches the process
+# that actually creates Agents — it falls back to dsh-base's
+# `provider: deepseek-official`, which needs DEEPSEEK_API_KEY and fails with
+# MISSING_CREDENTIAL. The generated rows sit between two marker comments; user
+# rows outside them are preserved verbatim. DSH_HOME_PATCH=off falls back to the
+# old --patch-only mounting, which only a single-process TUI can use.
 #
 # Modeled on ccc: source a side-by-side .env and export it. Unlike ccc, which
 # runs its CLI as a child, this launcher `exec`s it, so signals and the exit
@@ -89,8 +107,13 @@
 #                        web_fetch keeps the preset's own config. on leaves
 #                        the stock preset exactly as it is. Any other value
 #                        warns and falls back to off.
+#   DSH_HOME_PATCH       optional. on (default) writes the generated rows into
+#                        $DSH_HOME/cordis.patch.yml (the home layer), so both the
+#                        Client and a split Host read the same route, model,
+#                        MCP and policy rows. off mounts them as --patch overlays
+#                        instead — Client-only, single-process TUI only.
 #   DSH_PERMISSION_RULES optional. on (default) mounts assets/permission-rules.patch.yml
-#                        as a second --patch overlay: the declarative deny/ask rule
+#                        as part of the composition: the declarative deny/ask rule
 #                        table of the dsh-permission-rules plugin. off launches
 #                        without it. The plugin is installed into the profile on
 #                        first use and the rules stay a tracked asset, so the
@@ -103,9 +126,9 @@
 #   DSH_PERMISSION_RULES_PKG     optional. Installed package name
 #                        (default @darklinden/dsh-permission-rules).
 #   DSH_TRASH_GRANT      optional. on (default) mounts
-#                        assets/sandbox-policy-trash.patch.yml as an additional --patch
-#                        overlay: grants the OS trash directory to workspace-write
-#                        Sessions. off launches without it.
+#                        assets/sandbox-policy-trash.patch.yml as an additional layer
+#                        of the composition: grants the OS trash directory to
+#                        workspace-write Sessions. off launches without it.
 #   DSH_TRASH_GRANT_PATCH   optional. Grant-patch path
 #                        (default <repo>/assets/sandbox-policy-trash.patch.yml).
 #                        It must name the package in _PKG; a present but
@@ -301,6 +324,8 @@ if ! command -v dsh >/dev/null 2>&1; then
     echo "  npm install -g --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,@google/genai,protobufjs @deepseek-ai/dsh@latest"
     exit 1
 fi
+DSH_BIN="$(command -v dsh 2>/dev/null || true)"
+[ -z "$DSH_BIN" ] || DSH_BIN="$(realpath "$DSH_BIN")"
 DSH_HOME_DIR="$DSH_HOME"
 PROFILE_DIR="$DSH_HOME_DIR/profiles/$PROFILE"
 
@@ -530,7 +555,6 @@ DERIVED=""
 DERIVED_CACHED=""
 SRC=""
 PRESET=""
-DSH_BIN=""
 case "${DSA_WEB_SEARCH:-off}" in
     on) WEB_SEARCH=on ;;
     off) WEB_SEARCH=off ;;
@@ -539,11 +563,7 @@ case "${DSA_WEB_SEARCH:-off}" in
         WEB_SEARCH=off
         ;;
 esac
-if [ "$WEB_SEARCH" = off ]; then
-    DSH_BIN="$(command -v dsh 2>/dev/null || true)"
-    [ -z "$DSH_BIN" ] || DSH_BIN="$(realpath "$DSH_BIN")"
-fi
-if [ -n "${DSH_BIN:-}" ] && [ -x "$DSH_BIN" ]; then
+if [ "$WEB_SEARCH" = off ] && [ -n "${DSH_BIN:-}" ] && [ -x "$DSH_BIN" ]; then
     # Effective preset: the one the user passes to the app (last wins, so it
     # matches what dsh-pi-tui will parse), else $DSH_PI_TUI_PRESET, else the
     # roster default. The launch pins that same value with --preset so the
@@ -576,7 +596,12 @@ if [ -n "${DSH_BIN:-}" ] && [ -x "$DSH_BIN" ]; then
             SRC="$(node -e 'const{createRequire}=require("node:module");try{process.stdout.write(createRequire(process.argv[1]).resolve(process.argv[2]))}catch{process.exit(1)}' \
                 "$DSH_BIN" "@deepseek-ai/dsh-web-app/presets/$PRESET.patch.yml" 2>/dev/null)" || SRC=""
             if [ -n "$SRC" ] && [ -f "$SRC" ]; then
-                DERIVED="${TMPDIR:-/tmp}/dsh-agent-preset-$PRESET$HOME_TAG.yml"
+                # The installed dsh version is part of the cache KEY, not just of the
+                # freshness test: an upgrade or a downgrade makes $SRC older than a
+                # cache derived from the other release, and mtime alone would then
+                # call that foreign takeover fresh.
+                DSH_VERSION_TAG="$("$DSH_BIN" --version 2>/dev/null | head -1 | sed 's/[^A-Za-z0-9._-]/_/g')"
+                DERIVED="${TMPDIR:-/tmp}/dsh-agent-preset-$PRESET$HOME_TAG-${DSH_VERSION_TAG:-unknown}.yml"
                 # Install-once semantics: the derived block is a pure function of
                 # the official preset file, THIS script and the derivation helper,
                 # so a copy already newer than all three is reused instead of
@@ -608,9 +633,27 @@ if [ -n "${DSH_BIN:-}" ] && [ -x "$DSH_BIN" ]; then
     esac
 fi
 
+# Computer Use: DSH 0.3 ships the built-in ui-cua plugin as a Web-composition
+# patch; the pi-tui profile has no dsh-web-app bundle, so compose the official
+# rows here and turn ui-cua.enabled on. The row override keeps the patch's own
+# platform `disabled` expression because non-insert rows replace only config.
+CUA_PATCH=""
+if [ -n "${DSH_BIN:-}" ] && [ -x "$DSH_BIN" ]; then
+    CUA_PATCH="$(node -e 'const{createRequire}=require("node:module");try{process.stdout.write(createRequire(process.argv[1]).resolve(process.argv[2]))}catch{process.exit(1)}' \
+        "$DSH_BIN" "@deepseek-ai/dsh-web-app/cua.patch.yml" 2>/dev/null)" || CUA_PATCH=""
+fi
+if [ -n "$CUA_PATCH" ] && [ ! -f "$CUA_PATCH" ]; then
+    CUA_PATCH=""
+fi
+if [ -z "$CUA_PATCH" ]; then
+    echo "Computer Use: override skipped (cannot locate the official CUA patch)."
+fi
+
 # Regenerated on every launch under a fixed, home-scoped name: no accumulation,
 # no cross-home race on one file, and the path stays valid across the TUI's own
-# /update restart (same argv).
+# /update restart (same argv). Mounted as a --patch overlay only in the
+# DSH_HOME_PATCH=off fallback; the normal path copies this content into the home
+# layer below, where a split Host reads it too.
 OVERLAY="${TMPDIR:-/tmp}/dsh-agent-overlay$HOME_TAG.yml"
 # Written to a sibling then renamed into place, for the same reason as the
 # derived preset above: a concurrent launch of the SAME home may read this path
@@ -673,6 +716,18 @@ if [ -n "$DERIVED" ]; then
     printf '# Derived at launch from %s (never stale against a dsh upgrade).\n' "$SRC"
     cat "$DERIVED"
 fi
+if [ -n "$CUA_PATCH" ]; then
+    printf '\n# ── Computer Use: built-in ui-cua plugin enabled ──\n'
+    printf '# Derived at launch from %s.\n' "$CUA_PATCH"
+    cat "$CUA_PATCH"
+    printf '\n'
+    cat <<'YAML'
+- id: ui-cua
+  name: '@deepseek-ai/dsh-cua'
+  config:
+    enabled: true
+YAML
+fi
 } > "$OVERLAY_TMP" || { echo "Failed to write overlay $OVERLAY"; exit 1; }
 mv "$OVERLAY_TMP" "$OVERLAY" || { echo "Failed to move the overlay into place: $OVERLAY"; exit 1; }
 
@@ -712,6 +767,37 @@ else
     echo "Guard: unavailable (need executable wrong-cmd + wrong-cmd-subcmd and at least one name in wrong-cmd.d) — launching unguarded"
 fi
 
+# ── stale Host diagnosis ───────────────────────────────────────────────
+# A split dsh-pi-tui keeps its Host under $DSH_HOME/run/dsh-pi-tui/<scope>/ and
+# records the runtime it booted with in instance.json. A Host left over from
+# another dsh release keeps owning the local registry, and the Client then dies
+# with HOST_PROTOCOL_INCOMPATIBLE / HOST_START_TIMEOUT instead of starting — the
+# state an upgrade followed by a downgrade leaves behind. Report it with the pid
+# and the exact command; never kill it here, because it may belong to a session
+# running in another terminal.
+RUN_ROOT="$DSH_HOME_DIR/run/dsh-pi-tui"
+if [ -d "$RUN_ROOT" ]; then
+    DSH_VERSION_NOW="$(dsh --version 2>/dev/null | head -1)"
+    STALE_HOSTS="$(node -e '
+        const fs = require("node:fs"), path = require("node:path");
+        const root = process.argv[1];
+        for (const dir of fs.readdirSync(root)) {
+            const file = path.join(root, dir, "instance.json");
+            let instance;
+            try { instance = JSON.parse(fs.readFileSync(file, "utf8")) } catch { continue }
+            process.stdout.write([instance.hostPid ?? "-", instance.dshVersion ?? "-",
+                instance.bundleVersion ?? "-", instance.protocol ?? "-"].join("\t") + "\n");
+        }
+    ' "$RUN_ROOT" 2>/dev/null)"
+    while IFS=$'\t' read -r host_pid host_dsh host_bundle host_proto; do
+        [ -n "$host_pid" ] || continue
+        kill -0 "$host_pid" 2>/dev/null || continue
+        [ "$host_dsh" = "$DSH_VERSION_NOW" ] && continue
+        echo "dsh-pi-tui: WARNING — a stale Host (pid $host_pid, dsh $host_dsh, bundle $host_bundle, protocol $host_proto) still owns this home's local registry while this launcher runs dsh ${DSH_VERSION_NOW:-unknown}; the Client will fail with HOST_PROTOCOL_INCOMPATIBLE / HOST_START_TIMEOUT. Stop it first:" >&2
+        echo "  kill $host_pid" >&2
+    done <<< "$STALE_HOSTS"
+fi
+
 echo "Profile: $PROFILE"
 echo "Home: $DSH_HOME_DIR"
 if [ "$PI_TUI_STATE" = "linked" ]; then
@@ -724,7 +810,6 @@ else
 fi
 echo "Telemetry: disabled (DSH_TELEMETRY_DISABLED=1)"
 echo "Route: dsa/$DDD_MODEL via $DDD_PROTOCOL @ $DDD_BASE_URL (context $DDD_CONTEXT_WINDOW via $CONTEXT_SOURCE)"
-echo "Overlay: $OVERLAY"
 if [ "$PERMISSION_RULES_STATE" = "on" ]; then
     echo "Permission rules: on ($PERMISSION_RULES_PATCH)"
 elif [ "$PERMISSION_RULES_STATE" = "off" ]; then
@@ -743,6 +828,11 @@ if [ -n "$DERIVED" ]; then
     echo "Web search: built-in web_search disabled, web_fetch kept (preset '$PRESET' takeover${DERIVED_CACHED:+, cached})"
 else
     echo "Web search: stock"
+fi
+if [ -n "$CUA_PATCH" ]; then
+    echo "Computer Use: on (built-in ui-cua enabled)"
+else
+    echo "Computer Use: unavailable (official CUA patch not found)"
 fi
 
 # --profile/--patch are the dsh launcher flags; everything after them reaches
@@ -811,16 +901,102 @@ if [ "${DSA_AGENTS_LINK:-${DSA_SEED_AGENTS:-on}}" != "off" ]; then
     fi
 fi
 
-# --patch is repeatable: the generated overlay carries the route/preset rows,
-# the rule patch carries the declarative permission table, and the trash-grant
-# patch grants the OS trash directory. Each optional patch is mounted only when
-# its plugin is actually installed, so a failed install degrades to a normal
-# launch instead of an unresolvable row.
-PATCH_ARGS=(--patch "$OVERLAY")
-if [ "$PERMISSION_RULES_STATE" = "on" ]; then
-    PATCH_ARGS+=(--patch "$PERMISSION_RULES_PATCH")
+# ── home layer: the same composition, where the Host reads it ───────────────
+# dsh composes bundles -> profile cordis.patch.yml -> $DSH_HOME/cordis.patch.yml
+# -> --patch overlays, so the home layer is the only seam BOTH processes share:
+# the Client is launched with our argv, while a split Host (dsh-pi-tui 0.6.x) is
+# started by its own supervisor with the home directory and no launcher patch at
+# all — its entry passes only its own host-only patch and its candidate
+# environment strips SPLIT_PROCESS_EXTRA_PATCH. Rows mounted only as --patch
+# therefore reach the Client and never the process that creates Agents, which is
+# how a downgraded dsh ended up on dsh-base's `provider: deepseek-official`
+# default and refused to boot with MISSING_CREDENTIAL.
+#
+# The generated rows sit between two marker comments. Anything outside them is
+# machine-local preference and is preserved verbatim, in front of the block so
+# the generated rows keep the last word. Written to a sibling and renamed into
+# place for the same reason as the overlay above; a failure falls back to the
+# old --patch mounting instead of costing the boot.
+HOME_PATCH="$DSH_HOME_DIR/cordis.patch.yml"
+HOME_PATCH_TMP="$HOME_PATCH.$$"
+HOME_PATCH_MARK_BEGIN='# >>> dsh-agent deployment rows (generated each launch; do not edit this block)'
+HOME_PATCH_MARK_END='# <<< dsh-agent deployment rows'
+HOME_PATCH_STATE=off
+if [ "${DSH_HOME_PATCH:-on}" = "off" ]; then
+    # The overlays carry the same rows when the home layer is off, so a block left
+    # behind by an earlier run must go: an `insert` applied twice would add a
+    # second copy of that entry. The user's own rows are kept either way.
+    if [ -f "$HOME_PATCH" ] && grep -qF "$HOME_PATCH_MARK_BEGIN" "$HOME_PATCH" 2>/dev/null; then
+        if sed "/^# >>> dsh-agent deployment rows/,/^# <<< dsh-agent deployment rows/d" "$HOME_PATCH" 2>/dev/null > "$HOME_PATCH_TMP"; then
+            if grep -q '^[[:space:]]*-' "$HOME_PATCH_TMP"; then
+                mv "$HOME_PATCH_TMP" "$HOME_PATCH" \
+                    && echo "Home patch: off (DSH_HOME_PATCH=off) — launcher rows removed, your rows kept"
+            else
+                printf '# dsh-agent composition disabled (DSH_HOME_PATCH=off); no generated rows left.\n[]\n' > "$HOME_PATCH_TMP" \
+                    && mv "$HOME_PATCH_TMP" "$HOME_PATCH" \
+                    && echo "Home patch: off (DSH_HOME_PATCH=off) — generated rows removed"
+            fi
+        else
+            echo "Home patch: WARNING — cannot rewrite $HOME_PATCH; leaving it as it is" >&2
+        fi
+    else
+        echo "Home patch: off (DSH_HOME_PATCH=off) — a split Host will not see the dsa route"
+    fi
+else
+    {
+        # Drop the previous launcher block, keep everything the user wrote. The
+        # overlay and both tracked assets are top-level YAML sequences with no
+        # document separator, so they concatenate into one valid list. The empty
+        # `[]` document and its banner are the DSH_HOME_PATCH=off placeholder:
+        # they cannot precede rows, so they go too.
+        if [ -f "$HOME_PATCH" ]; then
+            sed -e "/^# >>> dsh-agent deployment rows/,/^# <<< dsh-agent deployment rows/d" \
+                -e '/^# dsh-agent composition disabled/d' \
+                -e '/^\[\]$/d' "$HOME_PATCH" 2>/dev/null
+        fi
+        printf '%s\n' "$HOME_PATCH_MARK_BEGIN"
+        cat "$OVERLAY"
+        if [ "$PERMISSION_RULES_STATE" = "on" ]; then
+            printf '\n'
+            cat "$PERMISSION_RULES_PATCH"
+        fi
+        if [ "$TRASH_GRANT_STATE" = "on" ]; then
+            printf '\n'
+            cat "$TRASH_GRANT_PATCH"
+        fi
+        printf '%s\n' "$HOME_PATCH_MARK_END"
+    } > "$HOME_PATCH_TMP" || {
+        echo "Home patch: WARNING — cannot write $HOME_PATCH_TMP; falling back to --patch overlays" >&2
+        HOME_PATCH_STATE=unavailable
+    }
+    if [ "$HOME_PATCH_STATE" != "unavailable" ]; then
+        if mv "$HOME_PATCH_TMP" "$HOME_PATCH"; then
+            HOME_PATCH_STATE=on
+        else
+            echo "Home patch: WARNING — cannot move the home layer into place: $HOME_PATCH; falling back to --patch overlays" >&2
+            HOME_PATCH_STATE=unavailable
+        fi
+    fi
 fi
-if [ "$TRASH_GRANT_STATE" = "on" ]; then
-    PATCH_ARGS+=(--patch "$TRASH_GRANT_PATCH")
+
+# --patch is repeatable and still the highest-precedence layer, but the generated
+# rows are mounted in exactly ONE place: an `insert` row applied twice would add a
+# second copy of that entry, so the overlays are used only when the home layer is
+# not in effect (DSH_HOME_PATCH=off, or a home layer that could not be written).
+PATCH_ARGS=()
+if [ "$HOME_PATCH_STATE" != "on" ]; then
+    PATCH_ARGS=(--patch "$OVERLAY")
+    if [ "$PERMISSION_RULES_STATE" = "on" ]; then
+        PATCH_ARGS+=(--patch "$PERMISSION_RULES_PATCH")
+    fi
+    if [ "$TRASH_GRANT_STATE" = "on" ]; then
+        PATCH_ARGS+=(--patch "$TRASH_GRANT_PATCH")
+    fi
 fi
+if [ "$HOME_PATCH_STATE" = "on" ]; then
+    echo "Composition: home layer $HOME_PATCH (Client and Host)"
+else
+    echo "Composition: --patch overlays $OVERLAY (Client only; home layer $HOME_PATCH_STATE)"
+fi
+export DSH_PI_TUI_BACKEND="${DSH_PI_TUI_BACKEND:-direct}"
 exec dsh --profile "$PROFILE" "${PATCH_ARGS[@]}" "${PRESET_ARG[@]}" "${SESSION_ARG[@]}" "$@"

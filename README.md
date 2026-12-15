@@ -167,6 +167,34 @@ bounded request (1 s connect, 3 s total); a missing `curl`/`jq`, a 4xx, a timeou
 unfamiliar body only falls back and never fails the launch (a black-holed endpoint can
 delay it by up to the 3 s cap).
 
+## Composition
+
+Every launch composes the same rows — the `dsa` provider route, the default
+model, the Tavily MCP server, the preset takeover that keeps `web_fetch` and
+drops `web_search`, the permission-rule table and the trash grant — into
+`$DSH_HOME/cordis.patch.yml`, the home layer dsh applies over every profile's own
+`cordis.patch.yml` and below an explicit `--patch`. The generated rows sit
+between two marker comments; whatever you write outside them is preserved
+verbatim.
+
+The placement is what makes the route reach the Host: since dsh-pi-tui 0.6 the
+TUI is a split process — the Client runs `dsh`, and a supervisor-started Host is
+what creates the Agents — and the Host boots with the home directory but with
+none of the launcher's `--patch` files. Mounted only as overlays, the rows
+configured the Client and left the Host on dsh-base's
+`provider: deepseek-official` default, which needs `DEEPSEEK_API_KEY` and fails
+at the first request with `MISSING_CREDENTIAL`. `DSH_HOME_PATCH=off` returns to
+`--patch`-only mounting: Client-only, so a single-process TUI only.
+
+The home layer also means a plain `dsh --profile pi-tui` in that home inherits
+the deployment route. The rows hold environment-variable *names*, never keys.
+
+A Host left behind by another dsh release still owns this home's local registry.
+The launcher reports it — pid, recorded dsh/bundle versions — with the exact
+`kill` command, instead of letting the Client die with
+`HOST_PROTOCOL_INCOMPATIBLE` / `HOST_START_TIMEOUT`; it never kills the process
+itself, because that Host may serve a session in another terminal.
+
 ## The guard
 
 `dsh-agent` prepends `bin/wrong-cmd.d/` to `PATH` immediately before `exec`;
@@ -211,8 +239,9 @@ the same command, so a fresh clone builds it too. The checkout pins
 
 ## Permission rules
 
-`dsh-agent` mounts `assets/permission-rules.patch.yml` as a second `--patch`
-overlay and installs `@darklinden/dsh-permission-rules` into the profile on first
+`dsh-agent` mounts `assets/permission-rules.patch.yml` as part of the
+[composition](#composition) and installs `@darklinden/dsh-permission-rules` into
+the profile on first
 use (install-once, like the jailbreak plugin). The table declares `deny` / `ask` rules
 matched against a tool name plus one narrow surface — shell command, file path,
 URL, or serialized arguments — so the A2 (no `rm`) and A4 (no secrets) statements
@@ -238,8 +267,9 @@ confines effects.
 ## Trash grant
 
 `dsh-agent` mounts `assets/sandbox-policy-trash.patch.yml` as an additional
-`--patch` overlay and installs `@darklinden/dsh-sandbox-policy-trash` into the
-profile on first use. The plugin grants the OS trash directory — macOS `~/.Trash`, Linux
+layer of the [composition](#composition) and installs
+`@darklinden/dsh-sandbox-policy-trash` into the profile on first use. The plugin
+grants the OS trash directory — macOS `~/.Trash`, Linux
 `$XDG_DATA_HOME/Trash` or `~/.local/share/Trash` — as an additional writable
 root for `workspace-write` Sessions, so the system `trash` command used by
 `bin/trash` is not blocked by the sandbox. The grant is per Session and
