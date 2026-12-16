@@ -141,6 +141,7 @@ initialises missing checkouts and warns instead of moving existing pointers.
 | `dsh-sillytavern` | `dsh-agent` in its own home with a SillyTavern AI preset imported as the active TUI prompt layer (no Web UI needed) |
 | `dsh-upgrade` | refresh submodules, `bin/ai-bridge`/`bin/ma`, the TUI build, `bin/photocraft-cli`, `bin/magpie`, the global dsh, and every plugin in `dsh-home/*/profiles/*`; `install.sh` is a symlink to it (see `--help`) |
 | `dsh-pi-tui-build` | build the local `dsh-pi-tui` checkout the profiles link (`--check` reports, `--force` rebuilds) |
+| `gen-img-grsai` | generate or edit images through GrsAI Nano Banana / GPT Image: pass `-i` zero or more times for text-to-image or image-to-image, submit asynchronously, poll, and save the result locally; reads `GRSAI_API_KEY` (and optional `GRSAI_BASE_URL`) from the process or repository `.env`, and `--help` lists every supported model with its parameter enums |
 | `ai-bridge`, `ai-bridge-with-log` | the local model bridge, foreground or logged in the background |
 | `ccc`, `commit` | small helpers |
 | `pull-all`, `push-all` | pull/push this superproject and every submodule, with pointer consistency checks |

@@ -1,0 +1,1422 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import base64
+import http.client
+import json
+import math
+import os
+import re
+import socket
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+DEFAULT_BASE_URL = "https://grsaiapi.com"
+DEFAULT_MODEL = "nano-banana-2"
+DEFAULT_TIMEOUT_SECONDS = 600.0
+API_REQUEST_TIMEOUT_SECONDS = 60.0
+DOWNLOAD_REQUEST_TIMEOUT_SECONDS = 120.0
+MAX_API_RESPONSE_BYTES = 4 * 1024 * 1024
+POLL_INITIAL_SECONDS = 1.0
+POLL_MAX_SECONDS = 5.0
+MAX_RETRY_AFTER_SECONDS = 30.0
+ERROR_DETAIL_LIMIT = 300
+TRANSIENT_STATUSES = frozenset((408, 425, 429, 500, 502, 503, 504))
+
+NANO_MODELS = (
+    "nano-banana",
+    "nano-banana-fast",
+    "nano-banana-2",
+    "nano-banana-2-cl",
+    "nano-banana-2-2k-cl",
+    "nano-banana-2-4k-cl",
+    "nano-banana-2.1",
+    "nano-banana-pro",
+    "nano-banana-pro-vt",
+    "nano-banana-pro-cl",
+    "nano-banana-pro-vip",
+    "nano-banana-pro-4k-vip",
+    "nano-banana-3",
+)
+NANO_BASE_RATIOS = (
+    "auto",
+    "1:1",
+    "16:9",
+    "9:16",
+    "4:3",
+    "3:4",
+    "3:2",
+    "2:3",
+    "5:4",
+    "4:5",
+    "21:9",
+)
+NANO_EXTRA_RATIOS = ("1:4", "4:1", "1:8", "8:1")
+NANO_EXTRA_RATIO_MODELS = frozenset(("nano-banana-2", "nano-banana-2.1", "nano-banana-3"))
+NANO_VARIANT_RATIO_MODELS = frozenset(
+    ("nano-banana-2-cl", "nano-banana-2-2k-cl", "nano-banana-2-4k-cl")
+)
+NANO_IMAGE_SIZES = ("1K", "2K", "4K")
+
+GPT_MODELS = (
+    "gpt-image-2",
+    "gpt-image-2-vip",
+    "gpt-image-2.5",
+    "gpt-image-2.5-flare",
+    "gpt-image-2.5-sunburst",
+    "gpt-image-2.6",
+    "gpt-image-2.6-flare",
+    "gpt-image-2.6-sunburst",
+)
+GPT_BASE_MODELS = frozenset(("gpt-image-2", "gpt-image-2.5", "gpt-image-2.6"))
+GPT_BASE_RATIOS = (
+    "auto",
+    "1:1",
+    "16:9",
+    "9:16",
+    "4:3",
+    "3:4",
+    "3:2",
+    "2:3",
+    "5:4",
+    "4:5",
+    "21:9",
+    "9:21",
+    "1:2",
+    "2:1",
+)
+GPT_PIXEL_MODELS = frozenset(
+    (
+        "gpt-image-2-vip",
+        "gpt-image-2.5-flare",
+        "gpt-image-2.5-sunburst",
+        "gpt-image-2.6-flare",
+        "gpt-image-2.6-sunburst",
+    )
+)
+GPT_PIXEL_PRESETS = frozenset(
+    (
+        "1024x1024",
+        "2048x2048",
+        "2880x2880",
+        "1280x720",
+        "2048x1152",
+        "3840x2160",
+        "720x1280",
+        "1152x2048",
+        "2160x3840",
+        "1152x864",
+        "2304x1728",
+        "3264x2448",
+        "864x1152",
+        "1728x2304",
+        "2448x3264",
+        "1536x1024",
+        "2048x1360",
+        "3504x2336",
+        "1024x1536",
+        "1360x2048",
+        "2336x3504",
+        "1120x896",
+        "2240x1792",
+        "3200x2560",
+        "896x1120",
+        "1792x2240",
+        "2560x3200",
+        "1456x624",
+        "2912x1248",
+        "3840x1648",
+        "624x1456",
+        "1248x2912",
+        "1648x3840",
+        "688x2048",
+        "1280x3840",
+        "2048x688",
+        "3840x1280",
+        "1536x768",
+        "3072x1536",
+        "3840x1920",
+        "768x1536",
+        "1536x3072",
+        "1920x3840",
+    )
+)
+GPT_QUALITY_VALUES = ("auto", "low", "medium", "high", "xhigh", "max")
+GPT_OUTPUT_FORMAT_VALUES = ("png", "gif", "svg")
+GPT_QUALITY_BY_MODEL: dict[str, frozenset[str] | None] = {
+    "gpt-image-2": frozenset(("auto",)),
+    "gpt-image-2-vip": frozenset(("auto", "low", "medium", "high")),
+    "gpt-image-2.5": frozenset(("auto",)),
+    "gpt-image-2.5-flare": frozenset(("auto", "low", "medium", "high")),
+    "gpt-image-2.5-sunburst": frozenset(("auto", "low", "medium", "high", "xhigh", "max")),
+    "gpt-image-2.6": None,
+    "gpt-image-2.6-flare": frozenset(("auto", "low", "medium", "high")),
+    "gpt-image-2.6-sunburst": frozenset(("auto", "low", "medium", "high")),
+}
+GPT_OUTPUT_FORMAT_BY_MODEL = {
+    "gpt-image-2": frozenset(("png",)),
+    "gpt-image-2-vip": frozenset(("png",)),
+    "gpt-image-2.5": frozenset(("png",)),
+    "gpt-image-2.5-flare": frozenset(("png",)),
+    "gpt-image-2.5-sunburst": frozenset(("png",)),
+    "gpt-image-2.6": frozenset(("png", "gif", "svg")),
+    "gpt-image-2.6-flare": frozenset(("png", "gif")),
+    "gpt-image-2.6-sunburst": frozenset(("png", "gif")),
+}
+PIXEL_VALUE_PATTERN = re.compile(r"^([1-9][0-9]*)x([1-9][0-9]*)$")
+COLON_RATIO_PATTERN = re.compile(r"^[1-9][0-9]*:[1-9][0-9]*$")
+NANO_FAMILY_PATTERN = re.compile(r"^nano-banana(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?$")
+GPT_FAMILY_PATTERN = re.compile(r"^gpt-image-[a-z0-9]+(?:[.-][a-z0-9]+)*$")
+
+MODEL_ENUM_HELP = """模型与参数枚举:
+
+Nano Banana 系列（全部型号通用 --image-size: 1K | 2K | 4K）:
+  --aspect-ratio 基础枚举（全部 13 个型号）:
+    auto | 1:1 | 16:9 | 9:16 | 4:3 | 3:4 | 3:2 | 2:3 | 5:4 | 4:5 | 21:9
+  --aspect-ratio 额外枚举（文档仅明确以下型号）:
+    nano-banana-2, nano-banana-2.1, nano-banana-3:
+      1:4 | 4:1 | 1:8 | 8:1
+  文档仅明确基础枚举、额外比例交服务端校验的型号:
+    nano-banana-2-cl, nano-banana-2-2k-cl, nano-banana-2-4k-cl
+  仅基础枚举的型号:
+    nano-banana, nano-banana-fast, nano-banana-pro, nano-banana-pro-vt,
+    nano-banana-pro-cl, nano-banana-pro-vip, nano-banana-pro-4k-vip
+  本族不支持 --quality、--background、--output-format。
+
+GPT Image 系列（本族不支持 --image-size；--background 仅接受 transparent）:
+  基础比例型号 gpt-image-2, gpt-image-2.5, gpt-image-2.6 的 --aspect-ratio:
+    auto | 1:1 | 16:9 | 9:16 | 4:3 | 3:4 | 3:2 | 2:3 | 5:4 | 4:5 | 21:9 | 9:21 | 1:2 | 2:1
+    也可传 1K 像素值，例如 1024x1024；文档未给出完整像素白名单，由服务端校验。
+
+  像素值型号 gpt-image-2-vip, gpt-image-2.5-flare, gpt-image-2.5-sunburst,
+  gpt-image-2.6-flare, gpt-image-2.6-sunburst 的 --aspect-ratio:
+    接受 auto 或以下具体像素值；不接受 1:1、16:9 等比例字符串。
+    冒号仅用于分组说明，--aspect-ratio 实际填写右侧的 WxH 值:
+      1:1 -> 1024x1024 | 2048x2048 | 2880x2880
+      16:9 -> 1280x720 | 2048x1152 | 3840x2160
+      9:16 -> 720x1280 | 1152x2048 | 2160x3840
+      4:3 -> 1152x864 | 2304x1728 | 3264x2448
+      3:4 -> 864x1152 | 1728x2304 | 2448x3264
+      3:2 -> 1536x1024 | 2048x1360 | 3504x2336
+      2:3 -> 1024x1536 | 1360x2048 | 2336x3504
+      5:4 -> 1120x896 | 2240x1792 | 3200x2560
+      4:5 -> 896x1120 | 1792x2240 | 2560x3200
+      21:9 -> 1456x624 | 2912x1248 | 3840x1648
+      9:21 -> 624x1456 | 1248x2912 | 1648x3840
+      1:3 -> 688x2048 | 1280x3840
+      3:1 -> 2048x688 | 3840x1280
+      2:1 -> 1536x768 | 3072x1536 | 3840x1920
+      1:2 -> 768x1536 | 1536x3072 | 1920x3840
+    文档只对 gpt-image-2-vip 明确开放列表之外的自定义 WxH，还须同时满足:
+      两条边均不超过 3840；两条边均为 16 的倍数；长边与短边之比不超过 3:1；
+      总像素数为 655360 至 8294400。其余四个型号的自定义范围交服务端校验。
+
+  各型号的 --quality 与 --output-format:
+    gpt-image-2:
+      --quality: auto
+      --output-format: png
+    gpt-image-2.5:
+      --quality: auto
+      --output-format: png
+    gpt-image-2.6:
+      --quality: 文档未列明，由服务端校验（全局可选值 auto | low | medium | high | xhigh | max）
+      --output-format: png | gif | svg
+    gpt-image-2-vip:
+      --quality: auto | low | medium | high
+      --output-format: png
+    gpt-image-2.5-flare:
+      --quality: auto | low | medium | high
+      --output-format: png
+    gpt-image-2.5-sunburst:
+      --quality: auto | low | medium | high | xhigh | max
+      --output-format: png
+    gpt-image-2.6-flare:
+      --quality: auto | low | medium | high
+      --output-format: png | gif
+    gpt-image-2.6-sunburst:
+      --quality: auto | low | medium | high
+      --output-format: png | gif
+
+  以上为当前文档列出的全部型号与枚举。未列出的同族新名称按 nano-banana-* / gpt-image-*
+  前缀放行，仅校验基础格式后交服务端判定；实际可用参数以服务端为准。
+"""
+
+USAGE_EXAMPLES = """示例:
+  gen-img-grsai -o cat.png "一只坐在窗台上的橘猫，清晨柔光"
+  gen-img-grsai -m nano-banana-2 --aspect-ratio 16:9 --image-size 2K -o poster.png "雨夜霓虹街头的电影海报"
+  gen-img-grsai -m gpt-image-2-vip --quality high --aspect-ratio 2048x2048 --output-format png -o edited.png -i ./subject.png -i https://example.com/style.png "保留人物，将背景改为海边日落"
+  gen-img-grsai -m gpt-image-2.6 --output-format gif --force -o motion.gif "霓虹灯下旋转的唱片"
+
+输出:
+  单张结果精确写入 -o；多张结果写入同目录的 名称-01.后缀、名称-02.后缀。
+  最终文件路径写到标准输出，进度和错误写到标准错误；不在本地转码。
+
+配置:
+  从进程环境或仓库根目录 .env 读取 GRSAI_API_KEY（进程环境优先），
+  GRSAI_BASE_URL 可选，默认 https://grsaiapi.com，可设为 https://grsai.dakka.com.cn。
+  参考图 -i 接受本地 PNG/JPEG/WebP/GIF 文件（自动编码）或 http(s) URL。
+  提交请求不自动重试；仅只读轮询与下载对短暂故障做有界重试。
+"""
+
+
+class CliError(Exception):
+    pass
+
+
+class UsageError(CliError):
+    pass
+
+
+class TransportError(CliError):
+    pass
+
+
+class HttpStatusError(CliError):
+    def __init__(self, status: int, detail: str = "", retry_after: float | None = None):
+        self.status = status
+        self.detail = detail
+        self.retry_after = retry_after
+        message = f"HTTP {status}"
+        if detail:
+            message += f": {detail}"
+        super().__init__(message)
+
+
+class RejectRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class HttpOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            parsed = urllib.parse.urlsplit(newurl)
+        except ValueError:
+            return None
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class DeadlineGuard:
+    def __init__(self, deadline: float):
+        self.deadline = deadline
+        self.expired = False
+        self._sockets: list[socket.socket] = []
+        self._lock = threading.Lock()
+        self._timer: threading.Timer | None = None
+
+    def __enter__(self):
+        global ACTIVE_DEADLINE_GUARD
+        ACTIVE_DEADLINE_GUARD = self
+        remaining = max(0.0, self.deadline - time.monotonic())
+        self._timer = threading.Timer(remaining, self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        global ACTIVE_DEADLINE_GUARD
+        if self._timer is not None:
+            self._timer.cancel()
+        if ACTIVE_DEADLINE_GUARD is self:
+            ACTIVE_DEADLINE_GUARD = None
+        return False
+
+    def _close_socket(self, sock: socket.socket) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def register(self, sock: socket.socket) -> None:
+        with self._lock:
+            expired = self.expired
+            if not expired:
+                self._sockets.append(sock)
+        if expired:
+            self._close_socket(sock)
+
+    def _expire(self) -> None:
+        with self._lock:
+            self.expired = True
+            sockets = list(self._sockets)
+            self._sockets.clear()
+        for sock in sockets:
+            self._close_socket(sock)
+
+
+ACTIVE_DEADLINE_GUARD: DeadlineGuard | None = None
+
+
+def register_active_socket(sock: socket.socket) -> None:
+    guard = ACTIVE_DEADLINE_GUARD
+    if guard is not None:
+        guard.register(sock)
+
+
+class TrackedHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        super().connect()
+        register_active_socket(self.sock)
+
+
+class TrackedHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        super().connect()
+        register_active_socket(self.sock)
+
+
+class TrackedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(TrackedHTTPConnection, req)
+
+
+class TrackedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(TrackedHTTPSConnection, req, context=self._context)
+
+
+API_OPENER = urllib.request.build_opener(
+    RejectRedirectHandler(),
+    TrackedHTTPHandler(),
+    TrackedHTTPSHandler(),
+)
+DOWNLOAD_OPENER = urllib.request.build_opener(
+    HttpOnlyRedirectHandler(),
+    TrackedHTTPHandler(),
+    TrackedHTTPSHandler(),
+)
+
+
+def positive_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("必须是大于 0 的有限秒数") from None
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("必须是大于 0 的有限秒数")
+    return seconds
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="gen-img-grsai",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "使用 GrsAI 生成或编辑图片，仅支持 Nano Banana 与 GPT Image 系列。\n"
+            "文生图只给 PROMPT；图生图额外用 -i 附一个或多个本地图片或 http(s) URL。\n"
+            "密钥从进程环境或仓库根目录 .env 的 GRSAI_API_KEY 读取；\n"
+            "可选 GRSAI_BASE_URL 覆盖默认服务节点。"
+        ),
+        epilog=USAGE_EXAMPLES + "\n" + MODEL_ENUM_HELP,
+    )
+    parser.add_argument("prompt", metavar="PROMPT", help="图片生成或编辑提示词")
+    parser.add_argument(
+        "-m",
+        "--model",
+        default=DEFAULT_MODEL,
+        metavar="MODEL",
+        help=f"模型名称（默认 {DEFAULT_MODEL}）；支持的型号及枚举见下方",
+    )
+    parser.add_argument(
+        "-i",
+        "--image",
+        action="append",
+        default=[],
+        metavar="IMAGE",
+        help="参考图本地路径或 http(s) URL，可重复；提供即为图生图",
+    )
+    parser.add_argument("-o", "--output", required=True, metavar="OUTPUT", help="输出图片文件路径")
+    parser.add_argument(
+        "--aspect-ratio",
+        metavar="VALUE",
+        help="比例或像素尺寸；Nano Banana 用比例枚举，GPT Image 按型号使用比例或 WxH",
+    )
+    parser.add_argument(
+        "--image-size",
+        choices=NANO_IMAGE_SIZES,
+        help="Nano Banana 分辨率档位：1K、2K、4K",
+    )
+    parser.add_argument(
+        "--quality",
+        choices=GPT_QUALITY_VALUES,
+        help="GPT Image 质量；各型号允许值见下方枚举",
+    )
+    parser.add_argument(
+        "--background",
+        choices=("transparent",),
+        help="GPT Image 背景；文档仅支持 transparent",
+    )
+    parser.add_argument(
+        "--output-format",
+        choices=GPT_OUTPUT_FORMAT_VALUES,
+        help="GPT Image 返回图片格式；各型号允许值见下方枚举",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=positive_seconds,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        metavar="SECONDS",
+        help=f"提交、等待生成和下载的总超时秒数（默认 {DEFAULT_TIMEOUT_SECONDS:g}）",
+    )
+    parser.add_argument("--force", action="store_true", help="允许替换已存在的输出文件")
+    return parser
+
+
+def load_dotenv(path: Path) -> dict[str, str]:
+    try:
+        content = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError):
+        raise CliError("无法读取仓库根目录的 .env 文件") from None
+    values: dict[str, str] = {}
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        name, raw_value = line.split("=", 1)
+        name = name.strip()
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None:
+            continue
+        raw_value = raw_value.lstrip()
+        if raw_value[:1] in ("'", '"'):
+            quote = raw_value[0]
+            chars: list[str] = []
+            index = 1
+            while index < len(raw_value):
+                char = raw_value[index]
+                if char == quote:
+                    break
+                if quote == '"' and char == "\\" and index + 1 < len(raw_value):
+                    escaped = raw_value[index + 1]
+                    chars.append({"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}.get(escaped, escaped))
+                    index += 2
+                    continue
+                chars.append(char)
+                index += 1
+            values[name] = "".join(chars)
+            continue
+        if raw_value.startswith("#"):
+            values[name] = ""
+            continue
+        inline_comment = re.search(r"\s+#", raw_value)
+        if inline_comment is not None:
+            raw_value = raw_value[: inline_comment.start()]
+        values[name] = raw_value.strip()
+    return values
+
+
+def load_settings() -> tuple[str, str]:
+    root = Path(__file__).resolve().parent.parent
+    file_values = load_dotenv(root / ".env")
+
+    def setting(name: str, default: str = "") -> str:
+        value = os.environ.get(name, "")
+        if not value.strip():
+            value = file_values.get(name, "")
+        value = value.strip()
+        return value if value else default
+
+    api_key = setting("GRSAI_API_KEY")
+    if not api_key:
+        raise CliError("未配置 GRSAI_API_KEY；请在仓库根目录 .env 或进程环境中设置")
+    if any(ord(char) < 32 or ord(char) == 127 for char in api_key):
+        raise CliError("GRSAI_API_KEY 包含无效的控制字符")
+    try:
+        api_key.encode("latin-1")
+    except UnicodeEncodeError:
+        raise CliError("GRSAI_API_KEY 包含不能用于 HTTP 请求头的字符") from None
+    base_url = setting("GRSAI_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
+    try:
+        base_url.encode("ascii")
+        parsed = urllib.parse.urlsplit(base_url)
+        parsed.port
+    except (UnicodeEncodeError, ValueError):
+        raise CliError("GRSAI_BASE_URL 不是有效的 http(s) 基础地址") from None
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.netloc
+        or parsed.query
+        or parsed.fragment
+        or any(char.isspace() for char in base_url)
+    ):
+        raise CliError("GRSAI_BASE_URL 必须是不含查询串或片段的 http(s) 基础地址")
+    return api_key, base_url
+
+
+def redact(text: str, api_key: str) -> str:
+    if api_key:
+        text = text.replace(api_key, "[redacted]")
+    return text
+
+
+def compact_detail(text: str, api_key: str) -> str:
+    detail = " ".join(redact(text, api_key).split())
+    if len(detail) > ERROR_DETAIL_LIMIT:
+        detail = detail[:ERROR_DETAIL_LIMIT] + "..."
+    return detail
+
+
+def summarize_error_body(raw: bytes, api_key: str) -> str:
+    if not raw:
+        return ""
+    decoded = raw.decode("utf-8", errors="replace")
+    detail = ""
+    try:
+        payload = json.loads(decoded)
+    except json.JSONDecodeError:
+        detail = decoded
+    else:
+        if isinstance(payload, dict):
+            error = payload.get("error")
+            if isinstance(error, dict):
+                detail = str(error.get("message") or error.get("code") or "")
+            elif error is not None:
+                detail = str(error)
+            if not detail:
+                for name in ("message", "msg", "detail"):
+                    value = payload.get(name)
+                    if isinstance(value, str) and value:
+                        detail = value
+                        break
+        elif isinstance(payload, str):
+            detail = payload
+        else:
+            detail = decoded
+    return compact_detail(detail, api_key)
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    if value is None:
+        return None
+    try:
+        seconds = float(value.strip())
+    except ValueError:
+        return None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return min(seconds, MAX_RETRY_AFTER_SECONDS)
+
+
+def constrain_response_timeout(response, timeout: float) -> None:
+    sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+    if sock is None:
+        return
+    try:
+        sock.settimeout(max(0.001, timeout))
+    except OSError:
+        pass
+
+
+def response_reader(response):
+    read1 = getattr(response, "read1", None)
+    if read1 is not None:
+        return read1
+    return response.read
+
+
+def read_api_response(response, deadline: float) -> bytes:
+    read = response_reader(response)
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TransportError("读取响应超时")
+        constrain_response_timeout(response, min(API_REQUEST_TIMEOUT_SECONDS, remaining))
+        chunk = read(8192)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_API_RESPONSE_BYTES:
+            raise CliError("GrsAI 响应超过可接受的大小")
+        chunks.append(chunk)
+        if time.monotonic() > deadline:
+            raise TransportError("读取响应超时")
+    return b"".join(chunks)
+
+
+def read_error_preview(exc: urllib.error.HTTPError, deadline: float) -> bytes:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return b""
+    constrain_response_timeout(exc, min(API_REQUEST_TIMEOUT_SECONDS, remaining))
+    try:
+        return response_reader(exc)(8192)
+    except (http.client.HTTPException, OSError):
+        return b""
+
+
+def request_json(request: urllib.request.Request, api_key: str, deadline: float) -> dict:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TransportError("等待响应超时")
+    guard = DeadlineGuard(deadline)
+    try:
+        with guard:
+            response = API_OPENER.open(
+                request,
+                timeout=min(API_REQUEST_TIMEOUT_SECONDS, max(0.001, remaining)),
+            )
+        with response:
+            status = getattr(response, "status", response.getcode())
+            if status != 200:
+                raise HttpStatusError(status)
+            raw = read_api_response(response, deadline)
+    except urllib.error.HTTPError as exc:
+        if guard.expired:
+            raise TransportError("读取响应超时") from None
+        retry_after = parse_retry_after(exc.headers.get("Retry-After") if exc.headers is not None else None)
+        try:
+            raw_error = read_error_preview(exc, deadline)
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        raise HttpStatusError(exc.code, summarize_error_body(raw_error, api_key), retry_after) from None
+    except HttpStatusError:
+        raise
+    except TransportError:
+        raise
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        if guard.expired:
+            raise TransportError("读取响应超时") from None
+        reason = getattr(exc, "reason", None) or str(exc)
+        raise TransportError(compact_detail(str(reason), api_key)) from None
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise CliError("GrsAI 响应不是有效的 UTF-8 JSON") from None
+    try:
+        payload = json.loads(decoded)
+    except json.JSONDecodeError:
+        raise CliError("GrsAI 响应不是有效的 JSON") from None
+    if not isinstance(payload, dict):
+        raise CliError("GrsAI 响应不是 JSON 对象")
+    return payload
+
+
+def validate_pixel_value(value: str) -> tuple[int, int] | None:
+    match = PIXEL_VALUE_PATTERN.fullmatch(value)
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def validate_vip_custom_pixel(value: str) -> str | None:
+    dimensions = validate_pixel_value(value)
+    if dimensions is None:
+        return "必须是 auto 或 WxH 格式的具体像素值"
+    width, height = dimensions
+    if width > 3840 or height > 3840:
+        return "最大边长必须小于或等于 3840px"
+    if width % 16 != 0 or height % 16 != 0:
+        return "两条边都必须是 16 的倍数"
+    long_side = max(width, height)
+    short_side = min(width, height)
+    if long_side > short_side * 3:
+        return "长边与短边之比不得超过 3:1"
+    pixels = width * height
+    if pixels < 655_360 or pixels > 8_294_400:
+        return "总像素数必须在 655360 到 8294400 之间"
+    return None
+
+
+def validate_options(args: argparse.Namespace) -> str:
+    if not args.prompt.strip():
+        raise UsageError("PROMPT 不能为空")
+    documented_model = True
+    if args.model in NANO_MODELS:
+        family = "nano"
+    elif NANO_FAMILY_PATTERN.fullmatch(args.model) is not None:
+        family = "nano"
+        documented_model = False
+    elif args.model in GPT_MODELS:
+        family = "gpt"
+    elif GPT_FAMILY_PATTERN.fullmatch(args.model) is not None:
+        family = "gpt"
+        documented_model = False
+    else:
+        raise UsageError(
+            f"不支持的模型 {args.model}；仅支持 Nano Banana 与 GPT Image 系列，完整列表见 --help"
+        )
+    if family == "nano":
+        for flag, value in (
+            ("--quality", args.quality),
+            ("--background", args.background),
+            ("--output-format", args.output_format),
+        ):
+            if value is not None:
+                raise UsageError(f"{flag} 仅适用于 GPT Image 系列")
+    elif args.image_size is not None:
+        raise UsageError("--image-size 仅适用于 Nano Banana 系列")
+
+    if args.aspect_ratio is not None:
+        args.aspect_ratio = args.aspect_ratio.strip()
+        if not args.aspect_ratio:
+            raise UsageError("--aspect-ratio 不能为空")
+        if family == "nano":
+            generic_nano_ratio = (
+                args.aspect_ratio == "auto" or COLON_RATIO_PATTERN.fullmatch(args.aspect_ratio) is not None
+            )
+            if not documented_model or args.model in NANO_VARIANT_RATIO_MODELS:
+                if not generic_nano_ratio:
+                    raise UsageError(
+                        f"模型 {args.model} 的 --aspect-ratio 必须是 auto 或 正整数:正整数 形式的比例；"
+                        "文档未单独确认的型号及额外比例交服务端校验"
+                    )
+            elif args.aspect_ratio in NANO_BASE_RATIOS:
+                pass
+            elif args.model in NANO_EXTRA_RATIO_MODELS and args.aspect_ratio in NANO_EXTRA_RATIOS:
+                pass
+            else:
+                allowed = list(NANO_BASE_RATIOS)
+                if args.model in NANO_EXTRA_RATIO_MODELS:
+                    allowed.extend(NANO_EXTRA_RATIOS)
+                raise UsageError(
+                    f"模型 {args.model} 的 --aspect-ratio 不支持 {args.aspect_ratio}；允许: {' | '.join(allowed)}"
+                )
+        elif not documented_model:
+            if (
+                args.aspect_ratio != "auto"
+                and COLON_RATIO_PATTERN.fullmatch(args.aspect_ratio) is None
+                and validate_pixel_value(args.aspect_ratio) is None
+            ):
+                raise UsageError(
+                    f"模型 {args.model} 的 --aspect-ratio 必须是 auto、正整数:正整数 比例或 WxH 像素值；"
+                    "具体支持范围交服务端校验"
+                )
+        elif args.model in GPT_BASE_MODELS:
+            if args.aspect_ratio not in GPT_BASE_RATIOS and validate_pixel_value(args.aspect_ratio) is None:
+                raise UsageError(
+                    f"模型 {args.model} 的 --aspect-ratio 必须是基础比例枚举或 WxH 像素值；"
+                    f"允许比例: {' | '.join(GPT_BASE_RATIOS)}"
+                )
+        elif args.model == "gpt-image-2-vip":
+            if args.aspect_ratio != "auto":
+                problem = validate_vip_custom_pixel(args.aspect_ratio)
+                if problem is not None:
+                    raise UsageError(f"模型 gpt-image-2-vip 的 --aspect-ratio 无效: {problem}")
+        else:
+            if args.aspect_ratio != "auto" and args.aspect_ratio not in GPT_PIXEL_PRESETS:
+                if validate_pixel_value(args.aspect_ratio) is None:
+                    raise UsageError(
+                        f"模型 {args.model} 的 --aspect-ratio 必须是 auto、文档列出的 WxH 像素值或 WxH 格式；"
+                        "不接受冒号比例字符串"
+                    )
+
+    if args.quality is not None:
+        allowed_quality = GPT_QUALITY_BY_MODEL.get(args.model)
+        if allowed_quality is not None and args.quality not in allowed_quality:
+            ordered_quality = [value for value in GPT_QUALITY_VALUES if value in allowed_quality]
+            raise UsageError(
+                f"模型 {args.model} 的 --quality 不支持 {args.quality}；允许: {' | '.join(ordered_quality)}"
+            )
+    if args.output_format is not None:
+        allowed_formats = GPT_OUTPUT_FORMAT_BY_MODEL.get(args.model)
+        if allowed_formats is not None and args.output_format not in allowed_formats:
+            ordered_formats = [value for value in GPT_OUTPUT_FORMAT_VALUES if value in allowed_formats]
+            raise UsageError(
+                f"模型 {args.model} 的 --output-format 不支持 {args.output_format}；"
+                f"允许: {' | '.join(ordered_formats)}"
+            )
+    return family
+
+
+def detect_raster_mime(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def detect_output_mime(data: bytes) -> str | None:
+    mime = detect_raster_mime(data)
+    if mime is not None:
+        return mime
+    head = data[:8192].lstrip(b"\xef\xbb\xbf \t\r\n")
+    lower = head.lower()
+    if lower.startswith(b"<svg"):
+        return "image/svg+xml"
+    if lower.startswith((b"<?xml", b"<!--")) and b"<svg" in lower:
+        return "image/svg+xml"
+    return None
+
+
+def validate_http_url(value: str, label: str) -> str:
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        parsed.port
+    except ValueError:
+        raise UsageError(f"{label} 不是有效的 http(s) URL") from None
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.netloc
+        or any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in value)
+    ):
+        raise UsageError(f"{label} 必须是有效的 http(s) URL")
+    return value
+
+
+def encode_reference(raw: str) -> str:
+    if raw.startswith("http://") or raw.startswith("https://"):
+        return validate_http_url(raw, "--image")
+    given = Path(raw).expanduser()
+    path = Path(os.path.abspath(given))
+    if not path.exists():
+        raise CliError(f"参考图不存在: {path}")
+    if not path.is_file():
+        raise CliError(f"参考图不是常规文件: {path}")
+    if not os.access(path, os.R_OK):
+        raise CliError(f"参考图不可读: {path}")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise CliError(f"无法读取参考图: {exc.strerror or exc}") from None
+    if not data:
+        raise CliError(f"参考图为空文件: {path}")
+    mime = detect_raster_mime(data)
+    if mime is None:
+        raise CliError(f"参考图格式不受支持，仅接受 PNG/JPEG/WebP/GIF: {path}")
+    encoded = base64.b64encode(data).decode("ascii")
+    return f"data:{mime};base64,{encoded}"
+
+
+def build_payload(args: argparse.Namespace, family: str) -> dict:
+    payload: dict = {
+        "model": args.model,
+        "prompt": args.prompt,
+        "images": [encode_reference(raw) for raw in args.image],
+        "replyType": "async",
+    }
+    if args.aspect_ratio is not None:
+        payload["aspectRatio"] = args.aspect_ratio
+    if family == "nano":
+        if args.image_size is not None:
+            payload["imageSize"] = args.image_size
+    else:
+        if args.quality is not None:
+            payload["quality"] = args.quality
+        if args.background is not None:
+            payload["background"] = args.background
+        if args.output_format is not None:
+            payload["outputFormat"] = args.output_format
+    return payload
+
+
+def prepare_output(raw_output: str, force: bool) -> Path:
+    if raw_output == "-":
+        raise UsageError("OUTPUT 必须是文件路径；不支持写到标准输出")
+    given = Path(raw_output).expanduser()
+    if not given.name or given.name in (".", ".."):
+        raise UsageError("OUTPUT 必须是文件路径")
+    output = Path(os.path.abspath(given))
+    if output.is_dir():
+        raise CliError("输出路径是一个目录")
+    parent = output.parent
+    if not parent.is_dir():
+        raise CliError(f"输出目录不存在: {parent}")
+    if not os.access(parent, os.W_OK | os.X_OK):
+        raise CliError(f"输出目录不可写: {parent}")
+    if os.path.lexists(output) and not force:
+        raise CliError("输出文件已存在；如需替换请加 --force")
+    return output
+
+
+def require_task_id(payload: dict, api_key: str) -> str:
+    task_id = payload.get("id")
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise CliError("GrsAI 响应缺少字符串字段 id")
+    return task_id.strip()
+
+
+def response_status(payload: dict) -> str:
+    status = payload.get("status")
+    if not isinstance(status, str) or not status.strip():
+        raise CliError("GrsAI 响应缺少字符串字段 status")
+    return status.strip().lower()
+
+
+def response_error_detail(payload: dict, api_key: str) -> str:
+    for name in ("error", "message"):
+        value = payload.get(name)
+        if isinstance(value, str):
+            if value.strip():
+                return compact_detail(value, api_key)
+        elif isinstance(value, dict):
+            message = value.get("message") or value.get("code")
+            if message:
+                return compact_detail(str(message), api_key)
+        elif value is not None:
+            text = compact_detail(str(value), api_key)
+            if text and text not in ("{}", "[]"):
+                return text
+    return ""
+
+
+def failed_task_message(task_id: str, status: str, payload: dict, api_key: str) -> str:
+    base = f"生成任务 {task_id} 状态为 {status}"
+    detail = response_error_detail(payload, api_key)
+    if detail:
+        return f"{base}: {detail}"
+    return base
+
+
+def extract_result_urls(payload: dict) -> list[str]:
+    results = payload.get("results")
+    if not isinstance(results, list) or not results:
+        raise CliError("生成任务已成功，但响应缺少非空结果列表 results")
+    urls: list[str] = []
+    for index, item in enumerate(results, start=1):
+        if not isinstance(item, dict):
+            raise CliError(f"结果列表第 {index} 项不是对象")
+        url = item.get("url")
+        if not isinstance(url, str) or not url.strip():
+            raise CliError(f"结果列表第 {index} 项缺少字符串字段 url")
+        normalized = url.strip()
+        try:
+            parsed = urllib.parse.urlsplit(normalized)
+            parsed.port
+        except ValueError:
+            raise CliError(f"结果列表第 {index} 项的 URL 无效") from None
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.netloc
+            or any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in normalized)
+        ):
+            raise CliError(f"结果列表第 {index} 项不是有效的 http(s) URL") from None
+        urls.append(normalized)
+    return urls
+
+
+def sleep_before_retry(delay: float, deadline: float, timeout_message: str) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise CliError(timeout_message)
+    time.sleep(min(delay, remaining))
+    if time.monotonic() >= deadline:
+        raise CliError(timeout_message)
+
+
+def retry_delay_after(error: Exception, current_delay: float) -> float:
+    if isinstance(error, HttpStatusError) and error.retry_after is not None:
+        return min(max(current_delay, error.retry_after), MAX_RETRY_AFTER_SECONDS)
+    return current_delay
+
+
+def report_progress(payload: dict, previous: int | None) -> int | None:
+    progress = payload.get("progress")
+    if not isinstance(progress, int) or isinstance(progress, bool):
+        return previous
+    if progress < 0 or progress > 100 or progress == previous:
+        return previous
+    print(f"生成进度: {progress}%", file=sys.stderr)
+    return progress
+
+
+def poll_task(
+    result_endpoint: str,
+    task_id: str,
+    api_key: str,
+    deadline: float,
+    initial_payload: dict,
+) -> dict:
+    timeout_message = f"等待生成任务超时: {task_id}"
+    query = urllib.parse.urlencode({"id": task_id})
+    request_url = f"{result_endpoint}?{query}"
+    delay = POLL_INITIAL_SECONDS
+    initial_progress = initial_payload.get("progress")
+    last_progress: int | None = (
+        initial_progress
+        if isinstance(initial_progress, int) and not isinstance(initial_progress, bool)
+        else None
+    )
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CliError(timeout_message)
+        request = urllib.request.Request(
+            request_url,
+            method="GET",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Accept": "application/json",
+                "User-Agent": "gen-img-grsai/1.0",
+            },
+        )
+        try:
+            payload = request_json(request, api_key, deadline)
+        except HttpStatusError as exc:
+            if exc.status not in TRANSIENT_STATUSES:
+                raise CliError(f"查询生成任务 {task_id} 失败: {exc}") from None
+            retry_delay = retry_delay_after(exc, delay)
+            sleep_before_retry(retry_delay, deadline, timeout_message)
+            delay = min(delay * 2, POLL_MAX_SECONDS)
+            continue
+        except TransportError:
+            sleep_before_retry(delay, deadline, timeout_message)
+            delay = min(delay * 2, POLL_MAX_SECONDS)
+            continue
+        returned_id = payload.get("id")
+        if not isinstance(returned_id, str) or not returned_id.strip():
+            raise CliError("查询生成结果时响应缺少字符串字段 id")
+        if returned_id.strip() != task_id:
+            raise CliError("查询生成结果时返回了不匹配的任务 id")
+        status = response_status(payload)
+        if status == "succeeded":
+            return payload
+        if status in ("failed", "violation"):
+            raise CliError(failed_task_message(task_id, status, payload, api_key))
+        if status != "running":
+            raise CliError(f"生成任务 {task_id} 返回未知状态: {status}")
+        last_progress = report_progress(payload, last_progress)
+        sleep_before_retry(delay, deadline, timeout_message)
+        delay = min(delay * 2, POLL_MAX_SECONDS)
+
+
+def submit_task(generate_endpoint: str, payload: dict, api_key: str, deadline: float) -> dict:
+    try:
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except UnicodeEncodeError:
+        raise CliError("请求包含无法编码为 UTF-8 的字符") from None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise CliError("等待生成任务超时")
+    request = urllib.request.Request(
+        generate_endpoint,
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "gen-img-grsai/1.0",
+        },
+    )
+    try:
+        return request_json(request, api_key, deadline)
+    except (HttpStatusError, TransportError) as exc:
+        raise CliError(f"提交生成任务失败: {exc}") from None
+
+
+def make_target_temp(parent: Path) -> Path:
+    try:
+        descriptor, name = tempfile.mkstemp(prefix=".gen-img-grsai-", suffix=".tmp", dir=parent)
+    except OSError as exc:
+        raise CliError(f"无法在输出目录创建临时文件: {exc.strerror or exc}") from None
+    os.close(descriptor)
+    return Path(name)
+
+
+def make_backup_temp(parent: Path) -> Path:
+    try:
+        descriptor, name = tempfile.mkstemp(prefix=".gen-img-grsai-backup-", suffix=".tmp", dir=parent)
+    except OSError as exc:
+        raise CliError(f"无法在输出目录创建备份临时文件: {exc.strerror or exc}") from None
+    os.close(descriptor)
+    return Path(name)
+
+
+def parse_content_length(headers) -> int | None:
+    value = headers.get("Content-Length")
+    if value is None:
+        return None
+    try:
+        length = int(value.strip())
+    except ValueError:
+        return None
+    return length if length >= 0 else None
+
+
+def download_image(url: str, destination: Path, deadline: float) -> None:
+    delay = POLL_INITIAL_SECONDS
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CliError("下载生成结果超时")
+        request = urllib.request.Request(
+            url,
+            method="GET",
+            headers={"Accept": "image/*,*/*;q=0.8", "User-Agent": "gen-img-grsai/1.0"},
+        )
+        guard = DeadlineGuard(deadline)
+        try:
+            with guard:
+                response = DOWNLOAD_OPENER.open(
+                    request,
+                    timeout=min(DOWNLOAD_REQUEST_TIMEOUT_SECONDS, max(0.1, remaining)),
+                )
+        except urllib.error.HTTPError as exc:
+            if guard.expired:
+                raise CliError("下载生成结果超时") from None
+            status = exc.code
+            retry_after = parse_retry_after(exc.headers.get("Retry-After") if exc.headers is not None else None)
+            try:
+                exc.close()
+            except Exception:
+                pass
+            if status in TRANSIENT_STATUSES:
+                wait = retry_delay_after(HttpStatusError(status, retry_after=retry_after), delay)
+                sleep_before_retry(wait, deadline, "下载生成结果超时")
+                delay = min(delay * 2, POLL_MAX_SECONDS)
+                continue
+            raise CliError(f"下载生成结果失败: HTTP {status}") from None
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+            if guard.expired:
+                raise CliError("下载生成结果超时") from None
+            reason = getattr(exc, "reason", None) or str(exc)
+            last_error = compact_detail(str(reason), "")
+            try:
+                sleep_before_retry(delay, deadline, "下载生成结果超时")
+            except CliError:
+                raise CliError(f"下载生成结果超时: {last_error}") from None
+            delay = min(delay * 2, POLL_MAX_SECONDS)
+            continue
+        try:
+            with response:
+                status = getattr(response, "status", response.getcode())
+                if status != 200:
+                    raise CliError(f"下载生成结果失败: HTTP {status}")
+                expected = parse_content_length(response.headers)
+                try:
+                    sink = destination.open("wb")
+                except OSError as exc:
+                    raise CliError(f"无法写入生成结果临时文件: {exc.strerror or exc}") from None
+                received = 0
+                read = response_reader(response)
+                try:
+                    with sink:
+                        while True:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise TransportError("下载超过总时限")
+                            constrain_response_timeout(
+                                response,
+                                min(DOWNLOAD_REQUEST_TIMEOUT_SECONDS, remaining),
+                            )
+                            try:
+                                chunk = read(65536)
+                            except (OSError, http.client.HTTPException) as exc:
+                                raise TransportError(str(exc)) from None
+                            if not chunk:
+                                break
+                            if time.monotonic() > deadline:
+                                raise TransportError("下载超过总时限")
+                            try:
+                                sink.write(chunk)
+                            except OSError as exc:
+                                raise CliError(f"写入生成结果失败: {exc.strerror or exc}") from None
+                            received += len(chunk)
+                except TransportError as exc:
+                    try:
+                        sleep_before_retry(delay, deadline, "下载生成结果超时")
+                    except CliError:
+                        raise CliError(f"下载生成结果超时: {compact_detail(str(exc), '')}") from None
+                    delay = min(delay * 2, POLL_MAX_SECONDS)
+                    continue
+                if expected is not None and received != expected:
+                    sleep_before_retry(delay, deadline, "下载生成结果超时")
+                    delay = min(delay * 2, POLL_MAX_SECONDS)
+                    continue
+                if received == 0:
+                    raise CliError("下载生成结果为空")
+                return
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+            reason = getattr(exc, "reason", None) or str(exc)
+            try:
+                sleep_before_retry(delay, deadline, "下载生成结果超时")
+            except CliError:
+                raise CliError(f"下载生成结果中断: {compact_detail(str(reason), '')}") from None
+            delay = min(delay * 2, POLL_MAX_SECONDS)
+            continue
+
+
+def validate_downloaded_image(path: Path) -> None:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            head = handle.read(8192)
+    except OSError as exc:
+        raise CliError(f"无法校验下载的图片: {exc.strerror or exc}") from None
+    if size <= 0 or not head:
+        raise CliError("下载的生成结果为空")
+    if detect_output_mime(head) is None:
+        raise CliError("下载的生成结果不是可识别的图片")
+
+
+def make_output_targets(output: Path, count: int) -> list[Path]:
+    if count == 1:
+        return [output]
+    return [output.with_name(f"{output.stem}-{index:02d}{output.suffix}") for index in range(1, count + 1)]
+
+
+def publish_images(urls: list[str], output: Path, force: bool, deadline: float) -> list[Path]:
+    targets = make_output_targets(output, len(urls))
+    for target in targets:
+        if os.path.isdir(target) and not os.path.islink(target):
+            raise CliError(f"输出路径是一个目录: {target}")
+    if not force:
+        collisions = [str(target) for target in targets if os.path.lexists(target)]
+        if collisions:
+            raise CliError("输出文件已存在；如需替换请加 --force: " + ", ".join(collisions))
+    staged: list[tuple[Path, Path]] = []
+    backups: list[tuple[Path, Path]] = []
+    published: list[Path] = []
+    try:
+        for target in targets:
+            staged.append((target, make_target_temp(target.parent)))
+        for url, (_, temporary) in zip(urls, staged):
+            download_image(url, temporary, deadline)
+            validate_downloaded_image(temporary)
+        if not force:
+            collisions = [str(target) for target, _ in staged if os.path.lexists(target)]
+            if collisions:
+                raise CliError("输出文件在生成期间被创建；为避免覆盖已停止写入: " + ", ".join(collisions))
+        try:
+            for target, _ in staged:
+                if os.path.isdir(target) and not os.path.islink(target):
+                    raise CliError(f"输出路径是一个目录: {target}")
+                if os.path.lexists(target):
+                    if not force:
+                        raise CliError(f"输出文件在发布期间被创建；为避免覆盖已停止写入: {target}")
+                    backup = make_backup_temp(target.parent)
+                    backups.append((target, backup))
+                    try:
+                        os.replace(target, backup)
+                    except BaseException:
+                        backups.pop()
+                        try:
+                            backup.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        raise
+            for target, temporary in staged:
+                try:
+                    if force:
+                        os.replace(temporary, target)
+                    else:
+                        try:
+                            os.link(temporary, target)
+                        except FileExistsError:
+                            raise CliError(
+                                f"输出文件在发布期间被创建；为避免覆盖已停止写入: {target}"
+                            ) from None
+                except OSError as exc:
+                    raise CliError(f"保存图片失败: {exc.strerror or exc}") from None
+                published.append(target)
+        except BaseException as exc:
+            rollback_errors: list[str] = []
+            backed_targets = {target for target, _ in backups}
+            for target in reversed(published):
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError as rollback_exc:
+                    if target not in backed_targets:
+                        rollback_errors.append(f"无法移除新文件 {target}: {rollback_exc.strerror or rollback_exc}")
+            for target, backup in reversed(backups):
+                try:
+                    os.replace(backup, target)
+                except OSError as rollback_exc:
+                    rollback_errors.append(
+                        f"无法恢复 {target}（备份保留在 {backup}）: {rollback_exc.strerror or rollback_exc}"
+                    )
+            if rollback_errors:
+                raise CliError("保存图片失败且回滚不完整: " + "; ".join(rollback_errors)) from exc
+            if isinstance(exc, (KeyboardInterrupt, CliError)):
+                raise
+            if isinstance(exc, OSError):
+                raise CliError(f"保存图片失败: {exc.strerror or exc}") from None
+            raise
+        for _, backup in backups:
+            try:
+                backup.unlink(missing_ok=True)
+            except OSError as exc:
+                print(
+                    f"gen-img-grsai: warning: 无法删除旧文件备份 {backup}: {exc.strerror or exc}",
+                    file=sys.stderr,
+                )
+        backups.clear()
+        return targets
+    finally:
+        for _, temporary in staged:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def run(args: argparse.Namespace) -> list[Path]:
+    family = validate_options(args)
+    output = prepare_output(args.output, args.force)
+    api_key, base_url = load_settings()
+    payload = build_payload(args, family)
+    deadline = time.monotonic() + args.timeout
+    generate_endpoint = f"{base_url}/v1/api/generate"
+    result_endpoint = f"{base_url}/v1/api/result"
+    submitted = submit_task(generate_endpoint, payload, api_key, deadline)
+    task_id = require_task_id(submitted, api_key)
+    status = response_status(submitted)
+    print(f"已提交生成任务: {task_id}（{status}）", file=sys.stderr)
+    if status == "succeeded":
+        final = submitted
+    elif status in ("failed", "violation"):
+        raise CliError(failed_task_message(task_id, status, submitted, api_key))
+    elif status == "running":
+        final = poll_task(result_endpoint, task_id, api_key, deadline, submitted)
+    else:
+        raise CliError(f"生成任务 {task_id} 返回未知状态: {status}")
+    urls = extract_result_urls(final)
+    return publish_images(urls, output, args.force, deadline)
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        outputs = run(args)
+    except UsageError as exc:
+        print(f"{parser.prog}: error: {exc}", file=sys.stderr)
+        return 2
+    except CliError as exc:
+        print(f"{parser.prog}: error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print(f"{parser.prog}: interrupted", file=sys.stderr)
+        return 130
+    try:
+        for output in outputs:
+            sys.stdout.write(f"{output}\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        return 0
+    except (OSError, UnicodeError) as exc:
+        print(f"{parser.prog}: error: 无法写出结果路径: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
