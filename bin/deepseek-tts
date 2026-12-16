@@ -1,0 +1,646 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import wave
+from pathlib import Path
+
+DEFAULT_BASE_URL = "https://api.deepseek.com"
+MAX_BILLED_CHARACTERS = 10_000
+MAX_REQUEST_BYTES = 64 * 1024
+SOCKET_TIMEOUT_SECONDS = 300
+STREAMING_RIFF_SIZES = frozenset((0xFFFFFFFE, 0xFFFFFFFF))
+
+FORMATS = {
+    "wav": {
+        "encoder": None,
+        "codec": "pcm_s16le",
+        "args": [],
+    },
+    "pcm": {
+        "encoder": None,
+        "codec": "pcm_s16le",
+        "args": ["-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", "-f", "s16le"],
+        "channels": 1,
+        "rate": 24000,
+    },
+    "mp3": {
+        "encoder": "libmp3lame",
+        "codec": "mp3",
+        "args": ["-c:a", "libmp3lame", "-q:a", "2", "-f", "mp3"],
+    },
+    "m4a": {
+        "encoder": "aac",
+        "codec": "aac",
+        "args": ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "ipod"],
+    },
+    "flac": {
+        "encoder": "flac",
+        "codec": "flac",
+        "args": ["-c:a", "flac", "-f", "flac"],
+    },
+    "ogg": {
+        "encoder": "libopus",
+        "codec": "opus",
+        "args": ["-c:a", "libopus", "-b:a", "128k", "-f", "ogg"],
+    },
+    "opus": {
+        "encoder": "libopus",
+        "codec": "opus",
+        "args": ["-c:a", "libopus", "-b:a", "128k", "-f", "ogg"],
+    },
+}
+
+
+class CliError(Exception):
+    pass
+
+
+class UsageError(CliError):
+    pass
+
+
+class RejectRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+HTTP_OPENER = urllib.request.build_opener(RejectRedirectHandler())
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="deepseek-tts",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "使用 DeepSeek Text to Speech 将文本合成为音频。\n"
+            "密钥从进程环境或仓库根目录 .env 的 DEEPSEEK_API_KEY 读取，\n"
+            "可选 DEEPSEEK_BASE_URL 覆盖默认服务地址。"
+        ),
+        epilog=(
+            "示例:\n"
+            "  deepseek-tts -o hello.mp3 \"你好，世界\"\n"
+            "  deepseek-tts --voice tide --format flac -o speech.dat --file article.md\n"
+            "  cat article.md | deepseek-tts --keep-markdown -o article.wav -\n\n"
+            "输出格式: wav、pcm、mp3、m4a、flac、ogg、opus。\n"
+            "未指定 --format 时从输出扩展名推断；pcm 为 24 kHz 单声道 s16le 裸流。\n"
+            "单次正文最多 10,000 个计费字符，JSON 请求体最多 64 KiB；超限不会自动拆分。\n"
+            "官方只返回 WAV/PCM，其他格式先校验完整 WAV 再由 ffmpeg 转码。"
+        ),
+    )
+    parser.add_argument("text", nargs="?", metavar="TEXT", help="要朗读的文本；使用 - 从标准输入读取")
+    parser.add_argument("-f", "--file", metavar="FILE", help="从 UTF-8 文本文件读取；- 表示标准输入")
+    parser.add_argument("-o", "--output", required=True, metavar="OUTPUT", help="音频输出文件")
+    parser.add_argument(
+        "--voice",
+        choices=("stella", "tide"),
+        default="stella",
+        help="stella 为女声（默认），tide 为男声",
+    )
+    parser.add_argument(
+        "--format",
+        dest="audio_format",
+        choices=tuple(FORMATS),
+        metavar="{wav,pcm,mp3,m4a,flac,ogg,opus}",
+        help="显式指定输出格式，优先于输出扩展名",
+    )
+    parser.add_argument(
+        "--keep-markdown",
+        action="store_true",
+        help="保留 Markdown 标记；默认请求服务端先移除标记",
+    )
+    parser.add_argument("--force", action="store_true", help="允许原子替换已存在的输出文件")
+    return parser
+
+
+def load_dotenv(path: Path) -> dict[str, str]:
+    try:
+        content = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError):
+        raise CliError("无法读取仓库根目录的 .env 文件") from None
+    values: dict[str, str] = {}
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        name, raw_value = line.split("=", 1)
+        name = name.strip()
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None:
+            continue
+        raw_value = raw_value.lstrip()
+        if raw_value[:1] in ("'", '"'):
+            quote = raw_value[0]
+            chars: list[str] = []
+            index = 1
+            while index < len(raw_value):
+                char = raw_value[index]
+                if char == quote:
+                    break
+                if quote == '"' and char == "\\" and index + 1 < len(raw_value):
+                    escaped = raw_value[index + 1]
+                    chars.append({"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}.get(escaped, escaped))
+                    index += 2
+                    continue
+                chars.append(char)
+                index += 1
+            values[name] = "".join(chars)
+            continue
+        if raw_value.startswith("#"):
+            values[name] = ""
+            continue
+        inline_comment = re.search(r"\s+#", raw_value)
+        if inline_comment is not None:
+            raw_value = raw_value[: inline_comment.start()]
+        values[name] = raw_value.strip()
+    return values
+
+
+def load_settings() -> tuple[str, str]:
+    root = Path(__file__).resolve().parent.parent
+    file_values = load_dotenv(root / ".env")
+
+    def setting(name: str, default: str = "") -> str:
+        value = os.environ.get(name, "")
+        if not value.strip():
+            value = file_values.get(name, "")
+        value = value.strip()
+        return value if value else default
+
+    api_key = setting("DEEPSEEK_API_KEY")
+    if not api_key:
+        raise CliError("未配置 DEEPSEEK_API_KEY；请在仓库根目录 .env 或进程环境中设置")
+    if any(ord(char) < 32 or ord(char) == 127 for char in api_key):
+        raise CliError("DEEPSEEK_API_KEY 包含无效的控制字符")
+    try:
+        api_key.encode("latin-1")
+    except UnicodeEncodeError:
+        raise CliError("DEEPSEEK_API_KEY 包含不能用于 HTTP 请求头的字符") from None
+    base_url = setting("DEEPSEEK_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
+    try:
+        base_url.encode("ascii")
+        parsed = urllib.parse.urlsplit(base_url)
+        parsed.port
+    except (UnicodeEncodeError, ValueError):
+        raise CliError("DEEPSEEK_BASE_URL 不是有效的 http(s) 基础地址") from None
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.netloc
+        or parsed.query
+        or parsed.fragment
+        or any(char.isspace() for char in base_url)
+    ):
+        raise CliError("DEEPSEEK_BASE_URL 必须是不含查询串或片段的 http(s) 基础地址")
+    return api_key, f"{base_url}/v1/tools/tts"
+
+
+def read_input_text(args: argparse.Namespace) -> str:
+    if args.text is not None and args.file is not None:
+        raise UsageError("不能同时提供位置文本和 --file")
+    if args.file is not None:
+        if args.file == "-":
+            if sys.stdin.isatty():
+                raise UsageError("标准输入没有提供文本")
+            raw = sys.stdin.buffer.read()
+        else:
+            try:
+                raw = Path(args.file).expanduser().read_bytes()
+            except OSError as exc:
+                raise CliError(f"无法读取输入文本: {exc.strerror or exc}") from None
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raise CliError("输入文本不是有效的 UTF-8") from None
+    elif args.text is None or args.text == "-":
+        if sys.stdin.isatty():
+            raise UsageError("没有输入文本；请传入 TEXT、--file 或通过标准输入提供内容")
+        try:
+            text = sys.stdin.buffer.read().decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raise CliError("输入文本不是有效的 UTF-8") from None
+    else:
+        text = args.text.removeprefix("\ufeff")
+    if not text.strip():
+        raise CliError("输入文本为空")
+    return text
+
+
+def build_request(text: str, voice: str, keep_markdown: bool) -> bytes:
+    billed_characters = sum(1 if ord(char) < 128 else 2 for char in text)
+    if billed_characters > MAX_BILLED_CHARACTERS:
+        raise CliError(
+            f"文本按保守计费规则为 {billed_characters} 个字符，超过单次请求上限 {MAX_BILLED_CHARACTERS}；"
+            "请拆分为多次合成"
+        )
+    payload = {
+        "text": text,
+        "voice_id": voice,
+        "format": "wav",
+        "filter_markdown": not keep_markdown,
+    }
+    try:
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except UnicodeEncodeError:
+        raise CliError("输入文本包含无法编码的 Unicode 字符") from None
+    if len(body) > MAX_REQUEST_BYTES:
+        raise CliError(f"JSON 请求体为 {len(body)} 字节，超过上限 {MAX_REQUEST_BYTES} 字节；请拆分文本")
+    return body
+
+
+def resolve_format(args: argparse.Namespace, output: Path) -> str:
+    if args.audio_format:
+        return args.audio_format
+    extension = output.suffix.lower().removeprefix(".")
+    if extension not in FORMATS:
+        raise UsageError("无法从输出扩展名推断格式；请使用 --format 指定 wav、pcm、mp3、m4a、flac、ogg 或 opus")
+    return extension
+
+
+def prepare_output(raw_output: str, force: bool) -> tuple[Path, Path]:
+    if raw_output == "-":
+        raise UsageError("OUTPUT 必须是文件路径；不支持将音频写到标准输出")
+    given = Path(raw_output).expanduser()
+    if not given.name or given.name in (".", ".."):
+        raise UsageError("OUTPUT 必须是文件路径")
+    output = Path(os.path.abspath(given))
+    if output.is_dir():
+        raise CliError("输出路径是一个目录")
+    parent = output.parent
+    if not parent.is_dir():
+        raise CliError(f"输出目录不存在: {parent}")
+    if not os.access(parent, os.W_OK | os.X_OK):
+        raise CliError(f"输出目录不可写: {parent}")
+    if os.path.lexists(output) and not force:
+        raise CliError("输出文件已存在；如需替换请加 --force")
+    return output, parent
+
+
+def find_tools() -> tuple[str, str]:
+    found: list[str] = []
+    for name in ("ffmpeg", "ffprobe"):
+        executable = shutil.which(name)
+        if executable is None:
+            raise CliError(f"未找到 {name}；请先安装并加入 PATH")
+        found.append(executable)
+    return found[0], found[1]
+
+
+def ensure_encoder(ffmpeg: str, encoder: str) -> None:
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise CliError(f"无法运行 ffmpeg: {exc.strerror or exc}") from None
+    available: set[str] = set()
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and re.fullmatch(r"[A-Z.]{6}", parts[0]):
+            available.add(parts[1])
+    if result.returncode != 0:
+        raise CliError("无法查询 ffmpeg 编码器")
+    if encoder not in available:
+        raise CliError(f"当前 ffmpeg 不包含编码器 {encoder}")
+
+
+def redact(text: str, api_key: str) -> str:
+    if api_key:
+        text = text.replace(api_key, "[redacted]")
+    return text
+
+
+def summarize_http_error(exc: urllib.error.HTTPError, api_key: str) -> str:
+    raw = b""
+    try:
+        raw = exc.read(8192)
+    except Exception:
+        pass
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
+    detail = ""
+    if raw:
+        decoded = raw.decode("utf-8", errors="replace")
+        try:
+            payload = json.loads(decoded)
+        except json.JSONDecodeError:
+            detail = decoded
+        else:
+            error = payload.get("error") if isinstance(payload, dict) else None
+            if isinstance(error, dict):
+                detail = str(error.get("message") or "")
+            elif isinstance(error, str):
+                detail = error
+            elif isinstance(payload, dict):
+                detail = str(payload.get("message") or "")
+    detail = " ".join(redact(detail, api_key).split())
+    if len(detail) > 300:
+        detail = detail[:300] + "..."
+    message = f"HTTP {exc.code}"
+    if detail:
+        message += f": {detail}"
+    return message
+
+
+def make_target_temp(parent: Path) -> Path:
+    try:
+        descriptor, name = tempfile.mkstemp(prefix=".deepseek-tts-", suffix=".tmp", dir=parent)
+    except OSError as exc:
+        raise CliError(f"无法在输出目录创建临时文件: {exc.strerror or exc}") from None
+    os.close(descriptor)
+    return Path(name)
+
+
+def fetch_wav(url: str, api_key: str, body: bytes, destination: Path) -> None:
+    request = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "audio/wav",
+            "User-Agent": "deepseek-tts/1.0",
+        },
+    )
+    try:
+        with HTTP_OPENER.open(request, timeout=SOCKET_TIMEOUT_SECONDS) as response:
+            status = getattr(response, "status", response.getcode())
+            if status != 200:
+                raise CliError(f"语音服务返回了意外的 HTTP 状态 {status}")
+            expected: int | None = None
+            content_length = response.headers.get("Content-Length")
+            if content_length is not None:
+                try:
+                    parsed_length = int(content_length.strip())
+                except ValueError:
+                    parsed_length = -1
+                if parsed_length >= 0:
+                    expected = parsed_length
+            try:
+                sink = destination.open("wb")
+            except OSError as exc:
+                raise CliError(f"无法写入音频临时文件: {exc.strerror or exc}") from None
+            received = 0
+            with sink:
+                while True:
+                    chunk = response.read(65536)
+                    if not chunk:
+                        break
+                    try:
+                        sink.write(chunk)
+                    except OSError as exc:
+                        raise CliError(f"写入音频失败: {exc.strerror or exc}") from None
+                    received += len(chunk)
+            if expected is not None and received != expected:
+                raise CliError(f"语音响应提前结束：收到 {received} 字节，预期 {expected} 字节")
+            if received == 0:
+                raise CliError("语音服务返回了空响应")
+    except urllib.error.HTTPError as exc:
+        raise CliError(f"TTS 请求失败: {summarize_http_error(exc, api_key)}") from None
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        reason = getattr(exc, "reason", None) or str(exc)
+        raise CliError(f"TTS 网络请求失败: {redact(str(reason), api_key)}") from None
+
+
+def inspect_wav_chunks(path: Path) -> tuple[int, int, int, int, int]:
+    try:
+        file_size = path.stat().st_size
+        with path.open("rb") as handle:
+            header = handle.read(12)
+            if len(header) != 12 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+                raise CliError("语音响应不是有效的 RIFF/WAVE 文件")
+            riff_size = int.from_bytes(header[4:8], "little")
+            position = 12
+            while position + 8 <= file_size:
+                handle.seek(position)
+                chunk_header = handle.read(8)
+                if len(chunk_header) != 8:
+                    break
+                chunk_id = chunk_header[:4]
+                chunk_size = int.from_bytes(chunk_header[4:8], "little")
+                data_size_offset = position + 4
+                data_offset = position + 8
+                if chunk_id == b"data":
+                    return riff_size, data_size_offset, data_offset, chunk_size, file_size
+                if chunk_size in STREAMING_RIFF_SIZES:
+                    raise CliError("WAV 非音频块使用了无效的流式长度")
+                next_position = data_offset + chunk_size + (chunk_size & 1)
+                if next_position <= position or next_position > file_size:
+                    raise CliError("WAV 文件头或块结构不完整")
+                position = next_position
+    except CliError:
+        raise
+    except OSError as exc:
+        raise CliError(f"无法读取 WAV 临时文件: {exc.strerror or exc}") from None
+    raise CliError("WAV 文件缺少 data 块")
+
+
+def patch_streaming_wav(path: Path, data_size_offset: int, data_bytes: int, file_size: int) -> None:
+    riff_size = file_size - 8
+    if data_bytes <= 0 or riff_size >= 0xFFFFFFFE or data_bytes >= 0xFFFFFFFE:
+        raise CliError("流式 WAV 的音频数据为空或超出 RIFF 长度上限")
+    try:
+        with path.open("r+b") as handle:
+            handle.seek(data_size_offset)
+            handle.write(data_bytes.to_bytes(4, "little"))
+            handle.seek(4)
+            handle.write(riff_size.to_bytes(4, "little"))
+    except OSError as exc:
+        raise CliError(f"无法修复流式 WAV 文件头: {exc.strerror or exc}") from None
+
+
+def validate_wav(path: Path) -> None:
+    riff_size, data_size_offset, data_offset, declared_data_size, file_size = inspect_wav_chunks(path)
+    streaming_data = declared_data_size in STREAMING_RIFF_SIZES
+    try:
+        with wave.open(str(path), "rb") as audio:
+            channels = audio.getnchannels()
+            sample_width = audio.getsampwidth()
+            frame_rate = audio.getframerate()
+            declared_frames = audio.getnframes()
+            if channels <= 0 or sample_width <= 0 or frame_rate <= 0 or declared_frames <= 0:
+                raise CliError("语音响应中没有有效的 WAV 音频")
+            received_bytes = 0
+            while True:
+                block = audio.readframes(65536)
+                if not block:
+                    break
+                received_bytes += len(block)
+    except CliError:
+        raise
+    except (wave.Error, EOFError, OSError) as exc:
+        raise CliError(f"语音响应不是完整的 WAV 文件: {exc}") from None
+    frame_size = channels * sample_width
+    if streaming_data:
+        actual_data_bytes = file_size - data_offset
+        if received_bytes != actual_data_bytes or actual_data_bytes % frame_size != 0:
+            raise CliError(
+                f"流式 WAV 音频数据不完整：读取 {received_bytes} 字节，帧大小为 {frame_size} 字节"
+            )
+        patch_streaming_wav(path, data_size_offset, actual_data_bytes, file_size)
+        return
+    expected_bytes = declared_frames * frame_size
+    if received_bytes != expected_bytes:
+        raise CliError(
+            f"WAV 音频数据不完整：读取 {received_bytes} 字节，文件头声明 {expected_bytes} 字节"
+        )
+    if riff_size in STREAMING_RIFF_SIZES and file_size - 8 < 0xFFFFFFFE:
+        try:
+            with path.open("r+b") as handle:
+                handle.seek(4)
+                handle.write((file_size - 8).to_bytes(4, "little"))
+        except OSError as exc:
+            raise CliError(f"无法修复 WAV 文件头: {exc.strerror or exc}") from None
+
+
+def transcode(source: Path, destination: Path, output_format: str, ffmpeg: str) -> None:
+    spec = FORMATS[output_format]
+    command = [
+        ffmpeg,
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(source),
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-sn",
+        "-dn",
+        "-map_metadata",
+        "-1",
+        *spec["args"],
+        str(destination),
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        raise CliError(f"无法运行 ffmpeg: {exc.strerror or exc}") from None
+    if result.returncode != 0:
+        detail = " ".join(result.stderr.split())
+        if len(detail) > 400:
+            detail = detail[-400:]
+        suffix = f": {detail}" if detail else ""
+        raise CliError(f"ffmpeg 转码为 {output_format} 失败{suffix}")
+
+
+def validate_encoded(path: Path, output_format: str, ffprobe: str) -> None:
+    spec = FORMATS[output_format]
+    command = [ffprobe, "-v", "error"]
+    if output_format == "pcm":
+        command.extend(["-f", "s16le", "-ar", "24000", "-ch_layout", "mono"])
+    command.extend(
+        [
+            "-i",
+            str(path),
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=codec_name,sample_rate,channels",
+            "-of",
+            "json",
+        ]
+    )
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        raise CliError(f"无法运行 ffprobe: {exc.strerror or exc}") from None
+    if result.returncode != 0:
+        raise CliError(f"转换后的 {output_format} 音频校验失败")
+    try:
+        streams = json.loads(result.stdout).get("streams", [])
+    except (json.JSONDecodeError, AttributeError):
+        streams = []
+    if not streams or not isinstance(streams[0], dict):
+        raise CliError(f"转换后的 {output_format} 音频没有有效音轨")
+    stream = streams[0]
+    if stream.get("codec_name") != spec["codec"]:
+        raise CliError(f"转换后的音频编码不是预期的 {spec['codec']}")
+    if output_format == "pcm":
+        if int(stream.get("channels", 0)) != spec["channels"] or int(stream.get("sample_rate", 0)) != spec["rate"]:
+            raise CliError("转换后的 PCM 不是 24 kHz 单声道 s16le")
+
+
+def run(args: argparse.Namespace) -> None:
+    given_output = Path(args.output).expanduser() if args.output != "-" else Path(args.output)
+    output_format = resolve_format(args, given_output)
+    text = read_input_text(args)
+    body = build_request(text, args.voice, args.keep_markdown)
+    output, parent = prepare_output(args.output, args.force)
+    api_key, endpoint = load_settings()
+    ffmpeg, ffprobe = find_tools()
+    encoder = FORMATS[output_format]["encoder"]
+    if encoder is not None:
+        ensure_encoder(ffmpeg, encoder)
+
+    target_temp: Path | None = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="deepseek-tts-") as workdir:
+            if output_format == "wav":
+                target_temp = make_target_temp(parent)
+                fetch_wav(endpoint, api_key, body, target_temp)
+                validate_wav(target_temp)
+            else:
+                raw_wav = Path(workdir) / "response.wav"
+                fetch_wav(endpoint, api_key, body, raw_wav)
+                validate_wav(raw_wav)
+                target_temp = make_target_temp(parent)
+                transcode(raw_wav, target_temp, output_format, ffmpeg)
+                validate_encoded(target_temp, output_format, ffprobe)
+            if os.path.lexists(output) and not args.force:
+                raise CliError("输出文件在合成期间被创建；为避免覆盖已停止写入")
+            os.replace(target_temp, output)
+            target_temp = None
+    except OSError as exc:
+        raise CliError(f"保存音频失败: {exc.strerror or exc}") from None
+    finally:
+        if target_temp is not None:
+            try:
+                target_temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        run(args)
+    except UsageError as exc:
+        print(f"{parser.prog}: error: {exc}", file=sys.stderr)
+        return 2
+    except CliError as exc:
+        print(f"{parser.prog}: error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print(f"{parser.prog}: interrupted", file=sys.stderr)
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
