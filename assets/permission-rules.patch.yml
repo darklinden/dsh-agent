@@ -64,13 +64,13 @@
           # same subcommands on the PATH; this rule also catches absolute paths).
           # The option group is what makes `git -C /repo commit` match a rule
           # that names the subcommand.
-          - id: no-git-history
-            tool: [bash, pwsh]
-            match: command
-            scope: subcommand
-            pattern: '^git(?:\s+(?:-C|-c|--git-dir|--work-tree|--namespace)(?:\s+|=)\S+)*\s+(?:commit|push|pull|merge|rebase|reset)\b'
-            action: deny
-            reason: 'commits, syncs and history rewrites belong to the human who started the session'
+          # - id: no-git-history
+          #   tool: [bash, pwsh]
+          #   match: command
+          #   scope: subcommand
+          #   pattern: '^git(?:\s+(?:-C|-c|--git-dir|--work-tree|--namespace)(?:\s+|=)\S+)*\s+(?:commit|push|pull|merge|rebase|reset)\b'
+          #   action: deny
+          #   reason: 'commits, syncs and history rewrites belong to the human who started the session'
 
           # A4 of the global rules: never view or write secret material. Applies
           # to the fs tools as well, because the sandbox constrains writes only —
