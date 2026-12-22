@@ -160,7 +160,7 @@ target_running() {
     done
     (( candidate == 1 )) || return 1
     status_rc=0
-    status_output="$(DSH_HOME="$DSH_HOME_ROOT/$home" DDD_CONTEXT_WINDOW=262144 "$DSH_BIN" --profile "$profile" daemon status 2>/dev/null </dev/null)" || status_rc=$?
+    status_output="$(DSH_HOME="$DSH_HOME_ROOT/$home" DDD_MODEL=dsh-stop-placeholder DDD_CONTEXT_WINDOW=262144 "$DSH_BIN" --profile "$profile" daemon status 2>/dev/null </dev/null)" || status_rc=$?
     host_state=""
     for line in "${(@f)status_output}"; do
         if [[ "$line" == host=* ]]; then
@@ -219,7 +219,7 @@ for (( i = 1; i <= ${#RUNNING_HOMES}; i++ )); do
     fi
     ATTEMPTED=$((ATTEMPTED + 1))
     print -r -- "dsh-stop: stopping $home/$profile"
-    DSH_HOME="$DSH_HOME_ROOT/$home" DDD_CONTEXT_WINDOW=262144 "$DSH_BIN" --profile "$profile" daemon stop </dev/null
+    DSH_HOME="$DSH_HOME_ROOT/$home" DDD_MODEL=dsh-stop-placeholder DDD_CONTEXT_WINDOW=262144 "$DSH_BIN" --profile "$profile" daemon stop </dev/null
     rc=$?
     if (( rc != 0 )); then
         print -u2 -r -- "dsh-stop: failed to stop $home/$profile (exit $rc)"
