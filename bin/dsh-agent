@@ -107,6 +107,13 @@
 #                        web_fetch keeps the preset's own config. on leaves
 #                        the stock preset exactly as it is. Any other value
 #                        warns and falls back to off.
+#   DSH_TIME_CONTEXT     optional. off (default) takes over the active agent
+#                        preset and disables its built-in clock/date reminder
+#                        rows (`time-context`, and `latest-reminder` in the
+#                        chat preset), so no periodic time/browser-zone
+#                        readings or per-turn date reminder are injected. on
+#                        leaves the stock preset rows as they are. Any other
+#                        value warns and falls back to off.
 #   DSH_HOME_PATCH       optional. on (default) writes the generated rows into
 #                        $DSH_HOME/cordis.patch.yml (the home layer), so both the
 #                        Client and a split Host read the same route, model,
@@ -563,7 +570,15 @@ case "${DSA_WEB_SEARCH:-off}" in
         WEB_SEARCH=off
         ;;
 esac
-if [ "$WEB_SEARCH" = off ] && [ -n "${DSH_BIN:-}" ] && [ -x "$DSH_BIN" ]; then
+case "${DSH_TIME_CONTEXT:-off}" in
+    on) TIME_CONTEXT=on ;;
+    off) TIME_CONTEXT=off ;;
+    *)
+        echo "DSH_TIME_CONTEXT: unknown value '$DSH_TIME_CONTEXT' (expected on|off); treating as off." >&2
+        TIME_CONTEXT=off
+        ;;
+esac
+if { [ "$WEB_SEARCH" = off ] || [ "$TIME_CONTEXT" = off ]; } && [ -n "${DSH_BIN:-}" ] && [ -x "$DSH_BIN" ]; then
     # Effective preset: the one the user passes to the app (last wins, so it
     # matches what dsh-pi-tui will parse), else $DSH_PI_TUI_PRESET, else the
     # roster default. The launch pins that same value with --preset so the
@@ -590,7 +605,7 @@ if [ "$WEB_SEARCH" = off ] && [ -n "${DSH_BIN:-}" ] && [ -x "$DSH_BIN" ]; then
     PRESET="$PRESET_FROM_ARGS"
     [ "$preset_seen" = 1 ] || PRESET="${DSH_PI_TUI_PRESET:-standard}"
     case "$PRESET" in
-        standard|ptc|minimal|cordis)
+        standard|chat|ptc|minimal|cordis)
             # Resolve through the dsh installation's own module graph instead
             # of guessing an install layout.
             SRC="$(node -e 'const{createRequire}=require("node:module");try{process.stdout.write(createRequire(process.argv[1]).resolve(process.argv[2]))}catch{process.exit(1)}' \
@@ -601,7 +616,7 @@ if [ "$WEB_SEARCH" = off ] && [ -n "${DSH_BIN:-}" ] && [ -x "$DSH_BIN" ]; then
                 # cache derived from the other release, and mtime alone would then
                 # call that foreign takeover fresh.
                 DSH_VERSION_TAG="$("$DSH_BIN" --version 2>/dev/null | head -1 | sed 's/[^A-Za-z0-9._-]/_/g')"
-                DERIVED="${TMPDIR:-/tmp}/dsh-agent-preset-$PRESET$HOME_TAG-${DSH_VERSION_TAG:-unknown}.yml"
+                DERIVED="${TMPDIR:-/tmp}/dsh-agent-preset-$PRESET$HOME_TAG-${DSH_VERSION_TAG:-unknown}-web-$WEB_SEARCH-time-$TIME_CONTEXT.yml"
                 # Install-once semantics: the derived block is a pure function of
                 # the official preset file, THIS script and the derivation helper,
                 # so a copy already newer than all three is reused instead of
@@ -616,19 +631,20 @@ if [ "$WEB_SEARCH" = off ] && [ -n "${DSH_BIN:-}" ] && [ -x "$DSH_BIN" ]; then
                 else
                     DERIVED_CACHED=""
                     if [ ! -f "$ROOT/assets/dsh-agent-preset.mjs" ]; then
-                        echo "Web search: override skipped (missing helper dsh-agent-preset.mjs)."
+                        echo "Preset takeover: skipped (missing helper dsh-agent-preset.mjs)."
                         DERIVED=""
                     else
                         node "$ROOT/assets/dsh-agent-preset.mjs" \
-                            "$DSH_BIN" "$SRC" "$DERIVED" "$PRESET" || DERIVED=""
+                            "$DSH_BIN" "$SRC" "$DERIVED" "$PRESET" "$WEB_SEARCH" "$TIME_CONTEXT" || DERIVED=""
+                        [ -z "$DERIVED" ] || [ -s "$DERIVED" ] || DERIVED=""
                     fi
                 fi
             else
-                echo "Web search: override skipped (cannot locate the official '$PRESET' preset)."
+                echo "Preset takeover: skipped (cannot locate the official '$PRESET' preset)."
             fi
             ;;
         *)
-            echo "Web search: override skipped (preset '$PRESET' ships no official patch file)."
+            echo "Preset takeover: skipped (preset '$PRESET' ships no official patch file)."
             ;;
     esac
 fi
@@ -712,7 +728,17 @@ YAML
 # own declaration row by id, so `web_search` never reaches the model while
 # `web_fetch` keeps the preset's stock config.
 if [ -n "$DERIVED" ]; then
-    printf '\n# ── preset takeover: built-in web_search disabled, web_fetch kept ──\n'
+    TAKEOVER_NOTE=""
+    if [ "$TIME_CONTEXT" = off ]; then
+        case "$PRESET" in
+            chat) TAKEOVER_NOTE="built-in latest-reminder disabled" ;;
+            *) TAKEOVER_NOTE="built-in time-context disabled" ;;
+        esac
+    fi
+    if [ "$WEB_SEARCH" = off ]; then
+        TAKEOVER_NOTE="${TAKEOVER_NOTE:+$TAKEOVER_NOTE; }built-in web_search disabled, web_fetch kept"
+    fi
+    printf '\n# ── preset takeover: %s ──\n' "$TAKEOVER_NOTE"
     printf '# Derived at launch from %s (never stale against a dsh upgrade).\n' "$SRC"
     cat "$DERIVED"
 fi
@@ -829,10 +855,15 @@ elif [ "$TRASH_GRANT_STATE" = "off" ]; then
 else
     echo "Trash grant: $TRASH_GRANT_STATE"
 fi
-if [ -n "$DERIVED" ]; then
+if [ -n "$DERIVED" ] && [ "$WEB_SEARCH" = off ]; then
     echo "Web search: built-in web_search disabled, web_fetch kept (preset '$PRESET' takeover${DERIVED_CACHED:+, cached})"
 else
     echo "Web search: stock"
+fi
+if [ -n "$DERIVED" ] && [ "$TIME_CONTEXT" = off ]; then
+    echo "Time/date context: off (preset '$PRESET' takeover${DERIVED_CACHED:+, cached})"
+else
+    echo "Time/date context: stock"
 fi
 if [ -n "$CUA_PATCH" ]; then
     echo "Computer Use: on (built-in ui-cua enabled)"

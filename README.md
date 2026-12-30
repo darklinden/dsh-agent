@@ -172,12 +172,22 @@ delay it by up to the 3 s cap).
 ## Composition
 
 Every launch composes the same rows — the `dsa` provider route, the default
-model, the Tavily MCP server, the preset takeover that keeps `web_fetch` and
-drops `web_search`, the permission-rule table and the trash grant — into
+model, the Tavily MCP server, the preset takeover that disables the built-in
+`time-context` and `latest-reminder` readings and keeps `web_fetch` while
+dropping `web_search`, the permission-rule table and the trash grant — into
 `$DSH_HOME/cordis.patch.yml`, the home layer dsh applies over every profile's own
 `cordis.patch.yml` and below an explicit `--patch`. The generated rows sit
 between two marker comments; whatever you write outside them is preserved
 verbatim.
+
+The preset takeover is derived from the installed preset at launch for
+`standard`, `ptc`, `cordis` and `chat`. `DSH_TIME_CONTEXT=off` (the default)
+disables the preset's clock/date reminder row — `time-context` in `standard`,
+`ptc` and `cordis`, `latest-reminder` in `chat` — so no periodic time or
+browser-zone readings and no per-turn date reminder are injected;
+`DSH_TIME_CONTEXT=on` keeps the stock row. `DSA_WEB_SEARCH=on` likewise keeps
+the stock `web_search` tool instead of dropping it. `minimal` ships neither
+clock row and stays unchanged.
 
 The placement is what makes the route reach the Host: since dsh-pi-tui 0.6 the
 TUI is a split process — the Client runs `dsh`, and a supervisor-started Host is
