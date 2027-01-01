@@ -9,6 +9,7 @@ import math
 import os
 import re
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -29,6 +30,7 @@ POLL_MAX_SECONDS = 5.0
 MAX_RETRY_AFTER_SECONDS = 30.0
 ERROR_DETAIL_LIMIT = 300
 TRANSIENT_STATUSES = frozenset((408, 425, 429, 500, 502, 503, 504))
+BITWARDEN_ITEM = "grsai"
 
 NANO_MODELS = (
     "nano-banana",
@@ -259,8 +261,9 @@ USAGE_EXAMPLES = """示例:
   最终文件路径写到标准输出，进度和错误写到标准错误；不在本地转码。
 
 配置:
-  从进程环境或仓库根目录 .env 读取 GRSAI_API_KEY（进程环境优先），
-  GRSAI_BASE_URL 可选，默认 https://grsaiapi.com，可设为 https://grsai.dakka.com.cn。
+  密钥由 bw get password grsai 从 Bitwarden 读取，需已解锁并导出 BW_SESSION。
+  GRSAI_BASE_URL 可选，从进程环境或仓库根目录 .env 读取（进程环境优先），
+  默认 https://grsaiapi.com，可设为 https://grsai.dakka.com.cn。
   参考图 -i 接受本地 PNG/JPEG/WebP/GIF 文件（自动编码）或 http(s) URL。
   提交请求不自动重试；仅只读轮询与下载对短暂故障做有界重试。
 """
@@ -417,8 +420,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "使用 GrsAI 生成或编辑图片，仅支持 Nano Banana 与 GPT Image 系列。\n"
             "文生图只给 PROMPT；图生图额外用 -i 附一个或多个本地图片或 http(s) URL。\n"
-            "密钥从进程环境或仓库根目录 .env 的 GRSAI_API_KEY 读取；\n"
-            "可选 GRSAI_BASE_URL 覆盖默认服务节点。"
+            "密钥由 bw get password grsai 从 Bitwarden 读取，需已解锁并导出 BW_SESSION；\n"
+            "可选 GRSAI_BASE_URL 从进程环境或仓库根目录 .env 覆盖默认服务节点。"
         ),
         epilog=USAGE_EXAMPLES + "\n" + MODEL_ENUM_HELP,
     )
@@ -523,6 +526,35 @@ def load_dotenv(path: Path) -> dict[str, str]:
     return values
 
 
+def bitwarden_api_key(item: str) -> str:
+    try:
+        completed = subprocess.run(
+            ["bw", "get", "password", item],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        raise CliError(f"无法运行 bw 读取 Bitwarden 条目 {item}：{detail}") from None
+    if completed.returncode != 0:
+        raise CliError(
+            f"bw get password {item} 失败（退出码 {completed.returncode}）；"
+            "请确认 Bitwarden 已解锁并在当前环境导出 BW_SESSION，且条目存在"
+        )
+    try:
+        secret = completed.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        raise CliError(f"Bitwarden 条目 {item} 的密码不是有效的 UTF-8 文本") from None
+    secret = secret.rstrip("\r\n")
+    if not secret.strip():
+        raise CliError(f"Bitwarden 条目 {item} 的密码为空")
+    if "\n" in secret or "\r" in secret:
+        raise CliError(f"Bitwarden 条目 {item} 的密码不是单行文本")
+    return secret
+
+
 def load_settings() -> tuple[str, str]:
     root = Path(__file__).resolve().parent.parent
     file_values = load_dotenv(root / ".env")
@@ -534,15 +566,13 @@ def load_settings() -> tuple[str, str]:
         value = value.strip()
         return value if value else default
 
-    api_key = setting("GRSAI_API_KEY")
-    if not api_key:
-        raise CliError("未配置 GRSAI_API_KEY；请在仓库根目录 .env 或进程环境中设置")
+    api_key = bitwarden_api_key(BITWARDEN_ITEM)
     if any(ord(char) < 32 or ord(char) == 127 for char in api_key):
-        raise CliError("GRSAI_API_KEY 包含无效的控制字符")
+        raise CliError(f"Bitwarden 条目 {BITWARDEN_ITEM} 的密码包含无效的控制字符")
     try:
         api_key.encode("latin-1")
     except UnicodeEncodeError:
-        raise CliError("GRSAI_API_KEY 包含不能用于 HTTP 请求头的字符") from None
+        raise CliError(f"Bitwarden 条目 {BITWARDEN_ITEM} 的密码包含不能用于 HTTP 请求头的字符") from None
     base_url = setting("GRSAI_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
     try:
         base_url.encode("ascii")

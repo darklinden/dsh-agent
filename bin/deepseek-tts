@@ -21,6 +21,7 @@ MAX_BILLED_CHARACTERS = 10_000
 MAX_REQUEST_BYTES = 64 * 1024
 SOCKET_TIMEOUT_SECONDS = 300
 STREAMING_RIFF_SIZES = frozenset((0xFFFFFFFE, 0xFFFFFFFF))
+BITWARDEN_ITEM = "deepseek-offical"
 
 FORMATS = {
     "wav": {
@@ -85,8 +86,8 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "使用 DeepSeek Text to Speech 将文本合成为音频。\n"
-            "密钥从进程环境或仓库根目录 .env 的 DEEPSEEK_API_KEY 读取，\n"
-            "可选 DEEPSEEK_BASE_URL 覆盖默认服务地址。"
+            "密钥由 bw get password deepseek-offical 从 Bitwarden 读取，需已解锁并导出 BW_SESSION；\n"
+            "可选 DEEPSEEK_BASE_URL 从进程环境或仓库根目录 .env 覆盖默认服务地址。"
         ),
         epilog=(
             "示例:\n"
@@ -172,6 +173,35 @@ def load_dotenv(path: Path) -> dict[str, str]:
     return values
 
 
+def bitwarden_api_key(item: str) -> str:
+    try:
+        completed = subprocess.run(
+            ["bw", "get", "password", item],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        raise CliError(f"无法运行 bw 读取 Bitwarden 条目 {item}：{detail}") from None
+    if completed.returncode != 0:
+        raise CliError(
+            f"bw get password {item} 失败（退出码 {completed.returncode}）；"
+            "请确认 Bitwarden 已解锁并在当前环境导出 BW_SESSION，且条目存在"
+        )
+    try:
+        secret = completed.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        raise CliError(f"Bitwarden 条目 {item} 的密码不是有效的 UTF-8 文本") from None
+    secret = secret.rstrip("\r\n")
+    if not secret.strip():
+        raise CliError(f"Bitwarden 条目 {item} 的密码为空")
+    if "\n" in secret or "\r" in secret:
+        raise CliError(f"Bitwarden 条目 {item} 的密码不是单行文本")
+    return secret
+
+
 def load_settings() -> tuple[str, str]:
     root = Path(__file__).resolve().parent.parent
     file_values = load_dotenv(root / ".env")
@@ -183,15 +213,13 @@ def load_settings() -> tuple[str, str]:
         value = value.strip()
         return value if value else default
 
-    api_key = setting("DEEPSEEK_API_KEY")
-    if not api_key:
-        raise CliError("未配置 DEEPSEEK_API_KEY；请在仓库根目录 .env 或进程环境中设置")
+    api_key = bitwarden_api_key(BITWARDEN_ITEM)
     if any(ord(char) < 32 or ord(char) == 127 for char in api_key):
-        raise CliError("DEEPSEEK_API_KEY 包含无效的控制字符")
+        raise CliError(f"Bitwarden 条目 {BITWARDEN_ITEM} 的密码包含无效的控制字符")
     try:
         api_key.encode("latin-1")
     except UnicodeEncodeError:
-        raise CliError("DEEPSEEK_API_KEY 包含不能用于 HTTP 请求头的字符") from None
+        raise CliError(f"Bitwarden 条目 {BITWARDEN_ITEM} 的密码包含不能用于 HTTP 请求头的字符") from None
     base_url = setting("DEEPSEEK_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
     try:
         base_url.encode("ascii")
